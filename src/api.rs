@@ -73,6 +73,29 @@ pub struct Album {
     pub artists: Vec<Named>,
     pub release_date: Option<String>,
     pub total_tracks: Option<u32>,
+    pub album_type: Option<String>,
+    pub label: Option<String>,
+}
+
+impl Album {
+    pub fn year(&self) -> &str {
+        self.release_date
+            .as_deref()
+            .map(|d| &d[..d.len().min(4)])
+            .unwrap_or_default()
+    }
+    pub fn artist_line(&self) -> String {
+        self.artists
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The ID part of a Spotify URI (`spotify:album:<id>`).
+pub fn uri_id(uri: &str) -> &str {
+    uri.rsplit(':').next().unwrap_or(uri)
 }
 
 /// A track or a podcast episode.
@@ -420,6 +443,58 @@ impl Api {
             "/search?q={}&type=track,artist,album,playlist&limit=10",
             enc(q)
         ))
+        .await
+    }
+
+    /// An album and all of its tracks (with the album filled in on each track).
+    pub async fn album(&self, id: &str) -> Result<(Album, Vec<Track>)> {
+        #[derive(Deserialize)]
+        struct Full {
+            #[serde(flatten)]
+            album: Album,
+            #[serde(default)]
+            tracks: Option<Paging<Track>>,
+        }
+        let full: Full = self.get(&format!("/albums/{id}")).await?;
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut next = None;
+        if let Some(p) = full.tracks {
+            tracks.extend(p.items.into_iter().flatten());
+            next = p.next;
+        }
+        if let Some(url) = next {
+            tracks.extend(self.all_pages::<Track>(&url, 500).await.unwrap_or_default());
+        }
+        let album = full.album;
+        for t in &mut tracks {
+            if t.album.is_none() {
+                t.album = Some(album.clone());
+            }
+        }
+        Ok((album, tracks))
+    }
+
+    pub async fn artist(&self, id: &str) -> Result<Artist> {
+        self.get(&format!("/artists/{id}")).await
+    }
+
+    pub async fn artist_top_tracks(&self, id: &str) -> Result<Vec<Track>> {
+        #[derive(Deserialize)]
+        struct T {
+            #[serde(default)]
+            tracks: Vec<Track>,
+        }
+        Ok(self
+            .get::<T>(&format!("/artists/{id}/top-tracks?market=from_token"))
+            .await?
+            .tracks)
+    }
+
+    pub async fn artist_albums(&self, id: &str) -> Result<Vec<Album>> {
+        self.all_pages(
+            &format!("/artists/{id}/albums?include_groups=album,single&limit=10"),
+            60,
+        )
         .await
     }
 

@@ -1,7 +1,7 @@
 //! Rendering.
 
 use crate::api::{Track, fmt_ms};
-use crate::app::{App, Item, Prompt, Tab};
+use crate::app::{App, Item, Page, PageKind, Prompt, Tab};
 use crate::visualizer::Mode;
 use ratatui::{
     Frame,
@@ -79,6 +79,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(f.area());
 
     draw_header(f, app, header);
+    let cur = current_uri(app);
+    let tab = app.tab;
+    if tab != Tab::Library
+        && tab != Tab::Jam
+        && let Some(page) = app.pages.get_mut(&tab).and_then(|v| v.last_mut())
+    {
+        draw_page(f, page, cur.as_deref(), body);
+        draw_player(f, app, player);
+        draw_footer(f, app, footer);
+        draw_overlays(f, app);
+        return;
+    }
     match app.tab {
         Tab::Now => draw_now(f, app, body),
         Tab::Library => draw_library(f, app, body),
@@ -90,6 +102,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_player(f, app, player);
     draw_footer(f, app, footer);
 
+    draw_overlays(f, app);
+}
+
+fn draw_overlays(f: &mut Frame, app: &mut App) {
     if let Some((devs, st)) = &mut app.devices {
         let area = popup(f.area(), 60, devs.len() as u16 + 4);
         f.render_widget(Clear, area);
@@ -438,7 +454,7 @@ fn current_uri(app: &App) -> Option<String> {
 fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(32), Constraint::Min(20)]).areas(area);
-    let focus_left = app.tracks_view.is_none();
+    let focus_left = app.page().is_none();
     let rows = app.library.iter().map(|it| match it {
         Item::Liked => Row::new(vec![Line::from(vec![
             Span::styled("♥ ", Style::new().fg(RED)),
@@ -463,23 +479,8 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(t, left, &mut app.library_state);
 
     let cur = current_uri(app);
-    match &mut app.tracks_view {
-        Some(v) if v.loading => {
-            f.render_widget(
-                Paragraph::new("Loading…")
-                    .fg(DIM)
-                    .block(block(v.title.clone())),
-                right,
-            );
-        }
-        Some(v) => {
-            let title = format!("{} · {} tracks", v.title, v.tracks.len());
-            let t = track_table(&v.tracks, cur.as_deref(), title).block(
-                block(format!("{} · {} tracks", v.title, v.tracks.len()))
-                    .border_style(Style::new().fg(GREEN)),
-            );
-            f.render_stateful_widget(t, right, &mut v.state);
-        }
+    match app.pages.get_mut(&Tab::Library).and_then(|v| v.last_mut()) {
+        Some(page) => draw_page(f, page, cur.as_deref(), right),
         None => {
             let p = Paragraph::new(vec![
                 Line::from(""),
@@ -492,6 +493,126 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
             f.render_widget(p, right);
         }
     }
+}
+
+/// A playlist, album or artist page.
+fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) {
+    let outer = block(page.kind.label().to_lowercase()).border_style(Style::new().fg(GREEN));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let [head, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(inner);
+    let tag_color = match page.kind {
+        PageKind::Album => Color::Rgb(120, 170, 255),
+        PageKind::Artist => GOLD,
+        _ => RED,
+    };
+    f.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", page.kind.label()),
+                    Style::new().fg(Color::Black).bg(tag_color).bold(),
+                ),
+                Span::raw("  "),
+                Span::styled(page.title.clone(), Style::new().fg(Color::White).bold()),
+            ]),
+            Line::from(Span::styled(
+                format!(" {}", page.subtitle),
+                Style::new().fg(DIM),
+            )),
+        ]),
+        head,
+    );
+    if page.loading {
+        f.render_widget(Paragraph::new(" Loading…").fg(DIM), body);
+        return;
+    }
+    if page.rows.is_empty() {
+        f.render_widget(Paragraph::new(" Nothing here.").fg(DIM), body);
+        return;
+    }
+    let artist_page = page.kind == PageKind::Artist;
+    let mut n = 0;
+    let rows = page.rows.iter().map(|it| match it {
+        Item::Track(t) => {
+            n += 1;
+            let playing = current == Some(t.uri.as_str());
+            let num = if playing {
+                Span::styled("♪", Style::new().fg(GREEN))
+            } else {
+                Span::styled(n.to_string(), Style::new().fg(DIM))
+            };
+            Row::new(vec![
+                Cell::from(num),
+                Cell::from(t.name.clone()).style(if playing {
+                    Style::new().fg(GREEN).bold()
+                } else {
+                    Style::new().fg(FG)
+                }),
+                Cell::from(t.artist_line()).style(Style::new().fg(Color::Rgb(180, 180, 185))),
+                Cell::from(if artist_page || page.kind != PageKind::Album {
+                    t.album_name().to_string()
+                } else {
+                    String::new()
+                })
+                .style(Style::new().fg(DIM)),
+                Cell::from(Line::from(fmt_ms(t.duration_ms)).alignment(Alignment::Right))
+                    .style(Style::new().fg(DIM)),
+            ])
+        }
+        Item::Album(a) => Row::new(vec![
+            Cell::from("◎").style(Style::new().fg(Color::Rgb(120, 170, 255))),
+            Cell::from(a.name.clone()).style(Style::new().fg(FG)),
+            Cell::from(a.album_type.clone().unwrap_or_else(|| "album".into()))
+                .style(Style::new().fg(Color::Rgb(120, 170, 255))),
+            Cell::from(a.year().to_string()).style(Style::new().fg(DIM)),
+            Cell::from(
+                Line::from(
+                    a.total_tracks
+                        .map(|t| format!("{t} tr"))
+                        .unwrap_or_default(),
+                )
+                .alignment(Alignment::Right),
+            )
+            .style(Style::new().fg(DIM)),
+        ]),
+        _ => Row::new(vec![""]),
+    });
+    let header = if artist_page {
+        vec![
+            "#",
+            "Popular tracks, then albums",
+            "Artist",
+            "Album / year",
+            "",
+        ]
+    } else {
+        vec![
+            "#",
+            "Title",
+            "Artist",
+            if page.kind == PageKind::Album {
+                ""
+            } else {
+                "Album"
+            },
+            "Time",
+        ]
+    };
+    let t = Table::new(
+        rows,
+        [
+            Constraint::Length(4),
+            Constraint::Percentage(40),
+            Constraint::Percentage(28),
+            Constraint::Percentage(32),
+            Constraint::Length(7),
+        ],
+    )
+    .header(Row::new(header).style(Style::new().fg(DIM).add_modifier(Modifier::ITALIC)))
+    .row_highlight_style(highlight())
+    .column_spacing(1);
+    f.render_stateful_widget(t, body, &mut page.state);
 }
 
 fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
@@ -906,11 +1027,21 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("v", "visual"),
             ("d", "devices"),
         ],
-        Tab::Library if app.tracks_view.is_some() => {
-            &[("enter", "play"), ("a", "queue"), ("esc", "back")]
-        }
+        _ if app.page().is_some() => &[
+            ("enter", "play/open"),
+            ("P", "play all"),
+            ("a", "queue"),
+            ("A/B", "artist/album"),
+            ("esc", "back"),
+        ],
         Tab::Library => &[("enter", "open"), ("P", "play playlist"), ("R", "refresh")],
-        Tab::Search => &[("/", "type"), ("enter", "play"), ("a", "queue")],
+        Tab::Search => &[
+            ("/", "type"),
+            ("enter", "play/open"),
+            ("P", "play"),
+            ("a", "queue"),
+            ("A/B", "artist/album"),
+        ],
         Tab::Queue => &[("enter", "skip to"), ("R", "refresh")],
         Tab::Profile => &[("enter", "play"), ("a", "queue"), ("t", "time range")],
         Tab::Jam => &[
@@ -946,6 +1077,8 @@ fn draw_help(f: &mut Frame) {
         ("j k ↑ ↓ g G", "move"),
         ("enter", "play / open"),
         ("a", "add to queue"),
+        ("A / B", "go to artist / album"),
+        ("P", "play the whole page"),
         ("esc", "back"),
     ];
     let area = popup(f.area(), 50, rows.len() as u16 + 2);
@@ -1047,6 +1180,70 @@ mod tests {
             app.devices = None;
             app.jam = None;
         }
+        // Pages: artist (tracks + albums), album and playlist, on several tabs.
+        use crate::api::{Album, Named};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let album = Album {
+            name: "Exodus".into(),
+            uri: "spotify:album:x".into(),
+            release_date: Some("1977-06-03".into()),
+            total_tracks: Some(10),
+            album_type: Some("album".into()),
+            ..Default::default()
+        };
+        let t = Track {
+            name: "Jamming".into(),
+            uri: "spotify:track:j".into(),
+            duration_ms: 211_000,
+            artists: vec![Named {
+                name: "Bob Marley".into(),
+                uri: "spotify:artist:b".into(),
+            }],
+            album: Some(album.clone()),
+            ..Default::default()
+        };
+        let mk = |kind, rows: Vec<Item>| Page {
+            kind,
+            key: "spotify:x".into(),
+            title: "Bob Marley & The Wailers".into(),
+            subtitle: "1977 · album · 10 tracks".into(),
+            rows,
+            state: TableState::default().with_selected(Some(0)),
+            loading: false,
+        };
+        for (tab, kind) in [
+            (Tab::Search, PageKind::Artist),
+            (Tab::Library, PageKind::Playlist),
+            (Tab::Now, PageKind::Album),
+            (Tab::Queue, PageKind::Artist),
+        ] {
+            app.tab = tab;
+            app.pages.entry(tab).or_default().push(mk(
+                kind,
+                vec![Item::Track(t.clone()), Item::Album(album.clone())],
+            ));
+            for (w, h) in [(160, 45), (80, 24), (40, 12)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|f| draw(f, &mut app)).unwrap();
+            }
+        }
+        app.tab = Tab::Search;
+        app.pages
+            .get_mut(&Tab::Search)
+            .unwrap()
+            .push(mk(PageKind::Album, vec![]));
+        let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.on_event(esc.clone());
+        assert_eq!(app.pages[&Tab::Search].len(), 1, "esc goes back one page");
+        assert_eq!(app.page().unwrap().kind, PageKind::Artist);
+        app.on_event(esc);
+        assert!(app.page().is_none(), "esc again returns to search results");
+        assert_eq!(
+            app.pages[&Tab::Library].len(),
+            1,
+            "other tabs keep their pages"
+        );
+
         if std::env::var_os("IRIE_DUMP").is_some() {
             let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
             for tab in [Tab::Now, Tab::Profile] {

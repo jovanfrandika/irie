@@ -35,6 +35,9 @@ and start or join a Spotify Jam without leaving the terminal.
 - **Library**: your playlists and Liked Songs. Open one, play from any track, or
   queue tracks.
 - **Search**: tracks, artists, albums and playlists.
+- **Browse**: open any artist (popular tracks, albums and singles), album or
+  playlist as a page, jump from any track to its artist (`A`) or album (`B`),
+  and go back with `esc`.
 - **Queue**: see what's up next and add tracks from anywhere with `a`.
 - **Profile**: your account, top artists and top tracks (4 weeks / 6 months /
   all time) and recently played.
@@ -101,6 +104,8 @@ irie logout
 | `j` `k` `↑` `↓` `g` `G` | move in lists |
 | `enter` | play / open |
 | `a` | add to queue |
+| `A` / `B` | go to the track's artist / album |
+| `P` | play the whole page (album, artist, playlist) |
 | `esc` | back |
 | `t` | (Profile) change time range |
 | `c` / `i` / `y` / `e` | (Jam) start / join / copy link / end or leave |

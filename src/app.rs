@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Now,
     Library,
@@ -67,21 +67,75 @@ pub enum PlayCtx {
     Uris,
 }
 
-pub struct TrackView {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageKind {
+    Liked,
+    Playlist,
+    Album,
+    Artist,
+}
+
+impl PageKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PageKind::Liked | PageKind::Playlist => "PLAYLIST",
+            PageKind::Album => "ALBUM",
+            PageKind::Artist => "ARTIST",
+        }
+    }
+}
+
+/// A browsable page: a playlist, an album or an artist.
+pub struct Page {
+    pub kind: PageKind,
+    /// The page's Spotify URI ("liked" for Liked Songs); also its identity.
+    pub key: String,
     pub title: String,
-    pub ctx: PlayCtx,
-    pub tracks: Vec<Track>,
+    pub subtitle: String,
+    pub rows: Vec<Item>,
     pub state: TableState,
     pub loading: bool,
+}
+
+impl Page {
+    fn new(kind: PageKind, key: String, title: String, subtitle: String) -> Self {
+        Self {
+            kind,
+            key,
+            title,
+            subtitle,
+            rows: vec![],
+            state: TableState::default(),
+            loading: true,
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Item> {
+        self.state.selected().and_then(|i| self.rows.get(i))
+    }
+
+    fn tracks(&self) -> Vec<Track> {
+        self.rows
+            .iter()
+            .filter_map(|r| {
+                if let Item::Track(t) = r {
+                    Some(t.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
 }
 
 pub enum Msg {
     Playback(Option<PlaybackState>),
     Me(User),
     Playlists(Vec<Playlist>),
-    Tracks {
-        title: String,
-        tracks: Vec<Track>,
+    Page {
+        key: String,
+        subtitle: Option<String>,
+        rows: Vec<Item>,
     },
     Search(Vec<Item>),
     Queue(Queue),
@@ -132,7 +186,7 @@ pub struct App {
 
     pub library: Vec<Item>,
     pub library_state: TableState,
-    pub tracks_view: Option<TrackView>,
+    pub pages: std::collections::HashMap<Tab, Vec<Page>>,
 
     pub search_input: String,
     pub search_editing: bool,
@@ -205,7 +259,7 @@ impl App {
             profile_state: TableState::default(),
             library: vec![Item::Liked],
             library_state: TableState::default().with_selected(Some(0)),
-            tracks_view: None,
+            pages: Default::default(),
             search_input: String::new(),
             search_editing: false,
             search_results: vec![],
@@ -556,43 +610,288 @@ impl App {
         self.spawn(async move { Ok(Msg::Devices(api.devices().await?)) });
     }
 
+    /// The page shown on the current tab, if any.
+    pub fn page(&self) -> Option<&Page> {
+        self.pages.get(&self.tab).and_then(|v| v.last())
+    }
+
+    fn page_mut(&mut self) -> Option<&mut Page> {
+        self.pages.get_mut(&self.tab).and_then(|v| v.last_mut())
+    }
+
+    fn push_page(&mut self, page: Page) {
+        self.pages.entry(self.tab).or_default().push(page);
+    }
+
     fn open_item(&mut self, item: Item) {
         match item {
             Item::Liked => {
-                self.tracks_view = Some(TrackView {
-                    title: "Liked Songs".into(),
-                    ctx: PlayCtx::Uris,
-                    tracks: vec![],
-                    state: TableState::default(),
-                    loading: true,
-                });
+                self.push_page(Page::new(
+                    PageKind::Liked,
+                    "liked".into(),
+                    "Liked Songs".into(),
+                    "Your liked songs".into(),
+                ));
                 let api = self.api.clone();
                 self.spawn(async move {
-                    Ok(Msg::Tracks {
-                        title: "Liked Songs".into(),
-                        tracks: api.liked_tracks().await?,
+                    let rows = api
+                        .liked_tracks()
+                        .await?
+                        .into_iter()
+                        .map(Item::Track)
+                        .collect();
+                    Ok(Msg::Page {
+                        key: "liked".into(),
+                        subtitle: None,
+                        rows,
                     })
                 });
             }
             Item::Playlist(p) => {
-                self.tracks_view = Some(TrackView {
-                    title: p.name.clone(),
-                    ctx: PlayCtx::Context(p.uri.clone()),
-                    tracks: vec![],
-                    state: TableState::default(),
-                    loading: true,
-                });
+                let owner = p
+                    .owner
+                    .as_ref()
+                    .map(|o| o.name().to_string())
+                    .unwrap_or_default();
+                let sub = if owner.is_empty() {
+                    format!("{} tracks", p.total())
+                } else {
+                    format!("by {owner} · {} tracks", p.total())
+                };
+                self.push_page(Page::new(
+                    PageKind::Playlist,
+                    p.uri.clone(),
+                    p.name.clone(),
+                    sub,
+                ));
                 let api = self.api.clone();
                 self.spawn(async move {
-                    Ok(Msg::Tracks {
-                        title: p.name.clone(),
-                        tracks: api.playlist_tracks(&p.id).await?,
+                    let rows = api
+                        .playlist_tracks(&p.id)
+                        .await?
+                        .into_iter()
+                        .map(Item::Track)
+                        .collect();
+                    Ok(Msg::Page {
+                        key: p.uri.clone(),
+                        subtitle: None,
+                        rows,
                     })
                 });
             }
+            Item::Album(a) => self.open_album(&a.uri, &a.name),
+            Item::Artist(a) => self.open_artist(&a.uri, &a.name),
             Item::Track(t) => self.play_track_in_album(&t),
-            Item::Album(a) => self.play_context(a.uri.clone(), &a.name),
-            Item::Artist(a) => self.play_context(a.uri.clone(), &a.name),
+        }
+    }
+
+    fn open_album(&mut self, uri: &str, name: &str) {
+        if uri.is_empty() {
+            return;
+        }
+        self.push_page(Page::new(
+            PageKind::Album,
+            uri.into(),
+            name.into(),
+            String::new(),
+        ));
+        let (api, key, id) = (
+            self.api.clone(),
+            uri.to_string(),
+            crate::api::uri_id(uri).to_string(),
+        );
+        self.spawn(async move {
+            let (album, tracks) = api.album(&id).await?;
+            let mut sub = vec![album.artist_line()];
+            for x in [
+                album.year().to_string(),
+                album.album_type.clone().unwrap_or_default(),
+            ] {
+                if !x.is_empty() {
+                    sub.push(x);
+                }
+            }
+            sub.push(format!("{} tracks", tracks.len()));
+            let rows = tracks.into_iter().map(Item::Track).collect();
+            Ok(Msg::Page {
+                key,
+                subtitle: Some(sub.join(" · ")),
+                rows,
+            })
+        });
+    }
+
+    fn open_artist(&mut self, uri: &str, name: &str) {
+        if uri.is_empty() {
+            return;
+        }
+        self.push_page(Page::new(
+            PageKind::Artist,
+            uri.into(),
+            name.into(),
+            String::new(),
+        ));
+        let (api, key, id, name) = (
+            self.api.clone(),
+            uri.to_string(),
+            crate::api::uri_id(uri).to_string(),
+            name.to_string(),
+        );
+        self.spawn(async move {
+            let (artist, top, albums) = tokio::join!(
+                api.artist(&id),
+                api.artist_top_tracks(&id),
+                api.artist_albums(&id)
+            );
+            // Spotify no longer gives development-mode apps top tracks (403);
+            // search ranks by popularity, so use the artist's best search hits.
+            let top = match top {
+                Ok(t) if !t.is_empty() => t,
+                _ => {
+                    let q = format!("artist:\"{name}\"");
+                    let mut hits = api.search_tracks(&q).await.unwrap_or_default();
+                    hits.retain(|t| t.artists.iter().any(|a| a.uri == key));
+                    // The same song often appears on several releases.
+                    let mut seen = std::collections::HashSet::new();
+                    hits.retain(|t| seen.insert(t.name.to_lowercase()));
+                    hits
+                }
+            };
+            let albums = albums?;
+            let mut sub = vec![];
+            if let Ok(a) = &artist {
+                if let Some(f) = a.followers.as_ref().filter(|f| f.total > 0) {
+                    sub.push(format!("{} followers", f.total));
+                }
+                if !a.genres.is_empty() {
+                    sub.push(
+                        a.genres
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                }
+            }
+            sub.push(format!("{} popular tracks", top.len()));
+            sub.push(format!("{} albums & singles", albums.len()));
+            let mut rows: Vec<Item> = top.into_iter().map(Item::Track).collect();
+            rows.extend(albums.into_iter().map(Item::Album));
+            Ok(Msg::Page {
+                key,
+                subtitle: Some(sub.join(" · ")),
+                rows,
+            })
+        });
+    }
+
+    /// The track that `A`/`B` act on in the current view.
+    fn focused_track(&self) -> Option<Track> {
+        if let Some(p) = self.page() {
+            return match p.selected() {
+                Some(Item::Track(t)) => Some(t.clone()),
+                _ => None,
+            };
+        }
+        match self.tab {
+            Tab::Now => self.playback.as_ref().and_then(|p| p.item.clone()),
+            Tab::Search => match self
+                .search_state
+                .selected()
+                .and_then(|i| self.search_results.get(i))
+            {
+                Some(Item::Track(t)) => Some(t.clone()),
+                _ => None,
+            },
+            Tab::Queue => self
+                .queue_state
+                .selected()
+                .and_then(|i| self.queue.as_ref()?.queue.get(i).cloned()),
+            Tab::Profile => self
+                .profile_state
+                .selected()
+                .and_then(|i| self.top_tracks.get(i).cloned()),
+            _ => None,
+        }
+    }
+
+    fn go_to_artist(&mut self) {
+        let Some(t) = self.focused_track() else {
+            return;
+        };
+        match t.artists.first().filter(|a| !a.uri.is_empty()) {
+            Some(a) => self.open_artist(&a.uri.clone(), &a.name.clone()),
+            None => self.error("This track has no artist page"),
+        }
+    }
+
+    fn go_to_album(&mut self) {
+        let Some(t) = self.focused_track() else {
+            return;
+        };
+        match t.album.as_ref().filter(|a| !a.uri.is_empty()) {
+            Some(a) => self.open_album(&a.uri.clone(), &a.name.clone()),
+            None => self.error("This track has no album page"),
+        }
+    }
+
+    /// Keys while a page is open. Returns true if handled.
+    fn on_page_key(&mut self, code: KeyCode, delta: isize) -> bool {
+        let Some(page) = self.page_mut() else {
+            return false;
+        };
+        if delta != 0 {
+            sel(&mut page.state, page.rows.len(), delta);
+            return true;
+        }
+        match code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
+                if let Some(v) = self.pages.get_mut(&self.tab) {
+                    v.pop();
+                }
+                true
+            }
+            KeyCode::Enter | KeyCode::Char('l') => {
+                let (kind, key, selected) = (page.kind, page.key.clone(), page.selected().cloned());
+                let tracks = page.tracks();
+                match selected {
+                    Some(Item::Track(t)) => {
+                        let idx = tracks.iter().position(|x| x.uri == t.uri).unwrap_or(0);
+                        match kind {
+                            PageKind::Playlist | PageKind::Album => {
+                                self.play_tracks(PlayCtx::Context(key), &tracks, idx)
+                            }
+                            PageKind::Liked | PageKind::Artist => {
+                                self.play_tracks(PlayCtx::Uris, &tracks, idx)
+                            }
+                        }
+                    }
+                    Some(other) => self.open_item(other),
+                    None => {}
+                }
+                true
+            }
+            KeyCode::Char('P') => {
+                let (kind, key, title, tracks) = (
+                    page.kind,
+                    page.key.clone(),
+                    page.title.clone(),
+                    page.tracks(),
+                );
+                match kind {
+                    PageKind::Liked => self.play_tracks(PlayCtx::Uris, &tracks, 0),
+                    _ => self.play_context(key, &title),
+                }
+                true
+            }
+            KeyCode::Char('a') => {
+                if let Some(Item::Track(t)) = page.selected().cloned() {
+                    self.enqueue(&t);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -717,13 +1016,23 @@ impl App {
                     .collect();
                 sel(&mut self.library_state, self.library.len(), 0);
             }
-            Msg::Tracks { title, tracks } => {
-                if let Some(v) = &mut self.tracks_view
-                    && v.title == title
+            Msg::Page {
+                key,
+                subtitle,
+                rows,
+            } => {
+                for page in self
+                    .pages
+                    .values_mut()
+                    .flatten()
+                    .filter(|p| p.key == key && p.loading)
                 {
-                    v.tracks = tracks;
-                    v.loading = false;
-                    sel(&mut v.state, v.tracks.len(), 0);
+                    page.rows = rows.clone();
+                    page.loading = false;
+                    if let Some(sub) = subtitle.clone().filter(|s| !s.is_empty()) {
+                        page.subtitle = sub;
+                    }
+                    sel(&mut page.state, page.rows.len(), 0);
                 }
             }
             Msg::Search(items) => {
@@ -789,8 +1098,8 @@ impl App {
             Msg::Error(s) => {
                 self.jam_busy = false;
                 self.searching = false;
-                if let Some(v) = &mut self.tracks_view {
-                    v.loading = false;
+                for p in self.pages.values_mut().flatten() {
+                    p.loading = false;
                 }
                 self.error(s);
             }
@@ -947,73 +1256,60 @@ impl App {
             _ => 0,
         };
 
+        if self.page().is_some() && self.on_page_key(code, delta) {
+            return true;
+        }
+        match code {
+            KeyCode::Char('A') => {
+                self.go_to_artist();
+                return true;
+            }
+            KeyCode::Char('B') => {
+                self.go_to_album();
+                return true;
+            }
+            _ => {}
+        }
+        if self.page().is_some() {
+            return false;
+        }
+
         match self.tab {
             Tab::Now => false,
             Tab::Library => {
-                if let Some(v) = &mut self.tracks_view {
-                    if delta != 0 {
-                        sel(&mut v.state, v.tracks.len(), delta);
-                        return true;
+                if delta != 0 {
+                    sel(&mut self.library_state, self.library.len(), delta);
+                    return true;
+                }
+                match code {
+                    KeyCode::Enter | KeyCode::Char('l') => {
+                        if let Some(item) = self
+                            .library_state
+                            .selected()
+                            .and_then(|i| self.library.get(i))
+                            .cloned()
+                        {
+                            self.open_item(item);
+                        }
+                        true
                     }
-                    match code {
-                        KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('h') => {
-                            self.tracks_view = None;
-                            true
+                    KeyCode::Char('P') => {
+                        if let Some(Item::Playlist(p)) = self
+                            .library_state
+                            .selected()
+                            .and_then(|i| self.library.get(i))
+                            .cloned()
+                        {
+                            self.play_context(p.uri.clone(), &p.name);
                         }
-                        KeyCode::Enter => {
-                            let (ctx, tracks, i) = (
-                                v.ctx.clone(),
-                                v.tracks.clone(),
-                                v.state.selected().unwrap_or(0),
-                            );
-                            self.play_tracks(ctx, &tracks, i);
-                            true
-                        }
-                        KeyCode::Char('a') => {
-                            if let Some(t) =
-                                v.state.selected().and_then(|i| v.tracks.get(i)).cloned()
-                            {
-                                self.enqueue(&t);
-                            }
-                            true
-                        }
-                        _ => false,
+                        true
                     }
-                } else {
-                    if delta != 0 {
-                        sel(&mut self.library_state, self.library.len(), delta);
-                        return true;
+                    KeyCode::Char('R') => {
+                        self.load_playlists();
+                        self.info("Refreshing playlists");
+                        true
                     }
-                    match code {
-                        KeyCode::Enter | KeyCode::Char('l') => {
-                            if let Some(item) = self
-                                .library_state
-                                .selected()
-                                .and_then(|i| self.library.get(i))
-                                .cloned()
-                            {
-                                self.open_item(item);
-                            }
-                            true
-                        }
-                        KeyCode::Char('P') => {
-                            if let Some(Item::Playlist(p)) = self
-                                .library_state
-                                .selected()
-                                .and_then(|i| self.library.get(i))
-                                .cloned()
-                            {
-                                self.play_context(p.uri.clone(), &p.name);
-                            }
-                            true
-                        }
-                        KeyCode::Char('R') => {
-                            self.load_playlists();
-                            self.info("Refreshing playlists");
-                            true
-                        }
-                        _ => false,
-                    }
+                    _ => false,
                 }
             }
             Tab::Search => {
@@ -1033,10 +1329,22 @@ impl App {
                             .and_then(|i| self.search_results.get(i))
                             .cloned()
                         {
-                            if let Item::Playlist(_) = item {
-                                self.tab = Tab::Library;
-                            }
                             self.open_item(item);
+                        }
+                        true
+                    }
+                    KeyCode::Char('P') => {
+                        match self
+                            .search_state
+                            .selected()
+                            .and_then(|i| self.search_results.get(i))
+                            .cloned()
+                        {
+                            Some(Item::Album(a)) => self.play_context(a.uri.clone(), &a.name),
+                            Some(Item::Artist(a)) => self.play_context(a.uri.clone(), &a.name),
+                            Some(Item::Playlist(p)) => self.play_context(p.uri.clone(), &p.name),
+                            Some(Item::Track(t)) => self.play_track_in_album(&t),
+                            _ => {}
                         }
                         true
                     }
