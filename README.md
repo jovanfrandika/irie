@@ -143,9 +143,16 @@ Your login token is saved with `0600` permissions in the same directory.
 
 ## Using your own Spotify app
 
-By default everything goes through the librespot client ID. If you'd rather the
-Web API side (library, search, queue, profile, playback control) run on your
-own registered app:
+Without a `client_id` in your config, irie logs in with librespot's client ID
+(Spotify's own desktop-app ID). With your own registered app, these run on
+your app's client ID:
+
+- the Web API: library, search, queue, profile and playback control
+- the web player's audio (macOS and Windows), which uses the same login
+
+Only two things still use librespot's ID, because Spotify only accepts them
+from its own clients: **Jam**, and the **librespot audio backend** (Linux, or
+`backend = "librespot"`). To set up your own app:
 
 1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard),
    log in and accept the terms.
@@ -160,10 +167,9 @@ own registered app:
    client_id = "your-client-id"
    redirect_uri = "https://irie.frandika.com/callback"   # optional; defaults to the local listener
    ```
-5. Run `irie login`, then `irie`. The first time, irie opens a second browser
-   tab for a one-time *streaming* login. Spotify only allows audio streaming
-   and Jam through its own client IDs, so that part stays on librespot's ID.
-   Its credentials are cached and you won't be asked again.
+5. Run `irie login`, then `irie`. The first time, irie also opens a second
+   browser tab for a one-time login with librespot's ID, which Jam (and the
+   librespot backend) need. It's cached, so you won't be asked again.
 
 Apps in Spotify's development mode only work for the accounts you add under
 **User Management** in the dashboard (your own account works automatically).
