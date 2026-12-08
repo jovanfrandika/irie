@@ -288,7 +288,15 @@ impl Api {
             format!("{BASE}{path}")
         };
         let mut retried_auth = false;
-        for _ in 0..4 {
+        // Path without the query string, for logs (queries can hold search text).
+        let what = format!(
+            "{method} {}",
+            url.trim_start_matches(BASE)
+                .split('?')
+                .next()
+                .unwrap_or_default()
+        );
+        for attempt in 1..=4 {
             let token = self.auth.access_token().await?;
             let mut req = self.http.request(method.clone(), &url).bearer_auth(token);
             req = match &body {
@@ -296,21 +304,33 @@ impl Api {
                 None if method != Method::GET => req.header("Content-Length", "0"),
                 None => req,
             };
-            let resp = req.send().await?;
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("{what}: request failed: {e}");
+                    return Err(e.into());
+                }
+            };
             let status = resp.status();
             match status {
                 StatusCode::TOO_MANY_REQUESTS => {
-                    let wait = resp
+                    let asked = resp
                         .headers()
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(1)
-                        .min(10);
+                        .and_then(|v| v.parse::<u64>().ok());
+                    let wait = asked.unwrap_or(1).min(10);
+                    log::warn!(
+                        "{what}: rate limited (429), Spotify asked to wait {}, retrying in {wait}s (attempt {attempt}/4)",
+                        asked
+                            .map(|s| format!("{s}s"))
+                            .unwrap_or_else(|| "(no Retry-After)".into())
+                    );
                     tokio::time::sleep(Duration::from_secs(wait)).await;
                     continue;
                 }
                 StatusCode::UNAUTHORIZED if !retried_auth => {
+                    log::info!("{what}: 401, refreshing the login and retrying");
                     retried_auth = true;
                     self.auth.invalidate().await;
                     continue;
@@ -323,6 +343,7 @@ impl Api {
                     .ok()
                     .and_then(|v| v["error"]["message"].as_str().map(String::from))
                     .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(200).collect());
+                log::warn!("{what}: {status}: {msg}");
                 bail!(ApiError {
                     status: status.as_u16(),
                     message: msg
@@ -334,6 +355,7 @@ impl Api {
             // Some player endpoints return a non-JSON snapshot id; ignore those.
             return Ok(serde_json::from_slice(&bytes).ok());
         }
+        log::error!("{what}: still rate limited after 4 attempts, giving up");
         Err(anyhow!(
             "Spotify is rate limiting requests, try again shortly"
         ))
@@ -682,5 +704,40 @@ pub fn fmt_ms(ms: u64) -> String {
         format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that always answers 429 with `Retry-After: 0`; returns how many requests it saw.
+    async fn always_429() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/me/player?secret=1", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        (url, hits)
+    }
+
+    #[tokio::test]
+    async fn rate_limit_retries_then_gives_up() {
+        let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Debug).try_init();
+        let (url, hits) = always_429().await;
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let err = api.send(Method::GET, &url, None).await.unwrap_err();
+        assert!(err.to_string().contains("rate limiting"), "{err}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

@@ -203,6 +203,7 @@ impl Auth {
                     return Ok(stored);
                 }
                 Err(e) => {
+                    log::warn!("token refresh attempt {} failed: {e:#}", attempt + 1);
                     last_err = Some(e);
                     tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
                 }

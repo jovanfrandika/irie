@@ -359,11 +359,15 @@ impl App {
     }
 
     fn info(&mut self, s: impl Into<String>) {
-        self.status = Some((s.into(), false, Instant::now()));
+        let s = s.into();
+        log::debug!("status: {s}");
+        self.status = Some((s, false, Instant::now()));
     }
 
     fn error(&mut self, s: impl Into<String>) {
-        self.status = Some((s.into(), true, Instant::now()));
+        let s = s.into();
+        log::error!("{s}");
+        self.status = Some((s, true, Instant::now()));
     }
 
     // ---------- playback helpers ----------

@@ -468,13 +468,20 @@ async fn start_librespot(
 /// `IRIE_LOG=debug` (or any env_logger filter) writes logs to irie's cache
 /// directory; CLI subcommands log to stderr instead.
 fn init_logging(paths: &Paths, to_stderr: bool) {
-    let Ok(filter) = std::env::var("IRIE_LOG") else {
-        return;
+    // Without IRIE_LOG, the TUI still records irie's own warnings and errors.
+    let filter = match std::env::var("IRIE_LOG") {
+        Ok(f) => f,
+        Err(_) if !to_stderr => "irie=warn".to_string(),
+        Err(_) => return,
     };
     let mut b = env_logger::Builder::new();
     b.parse_filters(&filter).format_timestamp_millis();
     if !to_stderr {
         let path = paths.cache_dir.join("irie.log");
+        // Keep the log from growing forever.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
         match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -482,7 +489,9 @@ fn init_logging(paths: &Paths, to_stderr: bool) {
         {
             Ok(f) => {
                 b.target(env_logger::Target::Pipe(Box::new(f)));
-                eprintln!("Logging to {}", path.display());
+                if std::env::var_os("IRIE_LOG").is_some() {
+                    eprintln!("Logging to {}", path.display());
+                }
             }
             Err(_) => return,
         }
