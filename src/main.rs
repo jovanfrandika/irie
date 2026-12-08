@@ -385,7 +385,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     let result = async {
         let mut input = EventStream::new();
         let mut frame = tokio::time::interval(Duration::from_millis(33));
-        let mut poll = tokio::time::interval(Duration::from_secs(3));
+        let mut poll = tokio::time::interval(Duration::from_secs(1));
         frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while app.running {
             tokio::select! {
@@ -400,7 +400,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
                     app.on_tick(bands);
                     terminal.draw(|f| ui::draw(f, &mut app))?;
                 }
-                _ = poll.tick() => app.refresh_playback(),
+                _ = poll.tick() => app.poll(),
             }
         }
         Ok::<(), anyhow::Error>(())

@@ -211,6 +211,7 @@ pub struct App {
     autoconnected: bool,
     autoconnect: bool,
     playback_loaded: bool,
+    last_poll: Instant,
     /// Why the web player's audio can't be visualized, if it can't.
     pub capture_problem: Option<String>,
 }
@@ -279,6 +280,7 @@ impl App {
             autoconnected: false,
             autoconnect,
             playback_loaded: false,
+            last_poll: Instant::now(),
             capture_problem: None,
         }
     }
@@ -318,6 +320,20 @@ impl App {
         self.refresh_playback();
         self.load_top();
         self.refresh_jam();
+    }
+
+    /// Periodic poll: often while playing, rarely otherwise, never while
+    /// Spotify has asked irie to pause.
+    pub fn poll(&mut self) {
+        if self.api.rate_limit_remaining().is_some() {
+            return;
+        }
+        let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
+        let every = if playing { 3 } else { 15 };
+        if self.last_poll.elapsed() >= Duration::from_secs(every) {
+            self.last_poll = Instant::now();
+            self.refresh_playback();
+        }
     }
 
     pub fn refresh_playback(&self) {

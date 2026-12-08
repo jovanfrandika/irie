@@ -18,7 +18,13 @@ const BASE: &str = "https://api.spotify.com/v1";
 pub struct Api {
     http: reqwest::Client,
     auth: Arc<Auth>,
+    /// When Spotify asks for a long pause (429 with a big Retry-After), no
+    /// request is sent until this moment: retrying early only extends it.
+    paused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
+
+/// Waits up to this long in place; longer pauses fail fast instead.
+const MAX_INLINE_WAIT: u64 = 10;
 
 // ---------- models ----------
 
@@ -273,7 +279,19 @@ impl Api {
             .timeout(Duration::from_secs(15))
             .build()
             .expect("http client");
-        Self { http, auth }
+        Self {
+            http,
+            auth,
+            paused_until: Default::default(),
+        }
+    }
+
+    /// How long Spotify has asked irie to stop sending requests, if at all.
+    pub fn rate_limit_remaining(&self) -> Option<Duration> {
+        let until = (*self.paused_until.lock().unwrap())?;
+        until
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
     }
 
     pub fn auth(&self) -> &Arc<Auth> {
@@ -297,6 +315,15 @@ impl Api {
                 .unwrap_or_default()
         );
         for attempt in 1..=4 {
+            if let Some(left) = self.rate_limit_remaining() {
+                if left.as_secs() >= MAX_INLINE_WAIT {
+                    bail!(
+                        "Spotify asked irie to pause for {}; try again then",
+                        crate::api::fmt_ms(left.as_millis() as u64)
+                    );
+                }
+                tokio::time::sleep(left).await;
+            }
             let token = self.auth.access_token().await?;
             let mut req = self.http.request(method.clone(), &url).bearer_auth(token);
             req = match &body {
@@ -319,7 +346,18 @@ impl Api {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.parse::<u64>().ok());
-                    let wait = asked.unwrap_or(1).min(10);
+                    let wait = asked.unwrap_or(1);
+                    if wait >= MAX_INLINE_WAIT {
+                        let until = std::time::Instant::now() + Duration::from_secs(wait);
+                        *self.paused_until.lock().unwrap() = Some(until);
+                        log::error!(
+                            "{what}: rate limited (429), Spotify asked to wait {wait}s; pausing all requests until then"
+                        );
+                        bail!(
+                            "Spotify asked irie to pause for {}; try again then",
+                            crate::api::fmt_ms(wait * 1000)
+                        );
+                    }
                     log::warn!(
                         "{what}: rate limited (429), Spotify asked to wait {}, retrying in {wait}s (attempt {attempt}/4)",
                         asked
@@ -715,7 +753,10 @@ mod tests {
     /// A server that always answers 429 with `Retry-After: 0`; returns how many requests it saw.
     async fn always_429() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/me/player?secret=1", listener.local_addr().unwrap());
+        let url = format!(
+            "http://{}/v1/me/player?secret=1",
+            listener.local_addr().unwrap()
+        );
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let h = hits.clone();
         tokio::spawn(async move {
@@ -732,8 +773,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_retry_after_pauses_all_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/me", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let e1 = api.send(Method::GET, &url, None).await.unwrap_err();
+        assert!(e1.to_string().contains("pause for 1:00:00"), "{e1}");
+        // Further calls fail fast without contacting Spotify.
+        let e2 = api.send(Method::GET, &url, None).await.unwrap_err();
+        assert!(e2.to_string().contains("pause for"), "{e2}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(api.rate_limit_remaining().is_some());
+    }
+
+    #[tokio::test]
     async fn rate_limit_retries_then_gives_up() {
-        let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Debug).try_init();
+        let _ = env_logger::builder()
+            .is_test(true)
+            .filter_level(log::LevelFilter::Debug)
+            .try_init();
         let (url, hits) = always_429().await;
         let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
         let err = api.send(Method::GET, &url, None).await.unwrap_err();
