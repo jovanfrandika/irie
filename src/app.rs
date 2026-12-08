@@ -149,6 +149,10 @@ pub enum Msg {
     Player(PlayerEvent),
     RefreshSoon,
     Queued,
+    Lyrics {
+        uri: String,
+        lyrics: Option<crate::lyrics::Lyrics>,
+    },
     Info(String),
     Error(String),
     EngineDown(String),
@@ -214,6 +218,12 @@ pub struct App {
     last_poll: Instant,
     /// Why the web player's audio can't be visualized, if it can't.
     pub capture_problem: Option<String>,
+    /// Show lyrics instead of the visualizer on Now Playing.
+    pub show_lyrics: bool,
+    /// Last track whose lookup failed (not retried until it changes or L).
+    lyrics_failed: Option<String>,
+    /// Lyrics per track URI; `None` while loading or after a failed lookup.
+    pub lyrics: std::collections::HashMap<String, Option<crate::lyrics::Lyrics>>,
 }
 
 fn sel(state: &mut TableState, len: usize, delta: isize) {
@@ -282,6 +292,9 @@ impl App {
             playback_loaded: false,
             last_poll: Instant::now(),
             capture_problem: None,
+            show_lyrics: false,
+            lyrics_failed: None,
+            lyrics: Default::default(),
         }
     }
 
@@ -334,6 +347,41 @@ impl App {
             self.last_poll = Instant::now();
             self.refresh_playback();
         }
+    }
+
+    pub fn lyrics_failed_for(&self, uri: &str) -> bool {
+        self.lyrics_failed.as_deref() == Some(uri)
+    }
+
+    /// Fetch lyrics for the current track once, while lyrics are shown.
+    fn load_lyrics(&mut self) {
+        if !self.show_lyrics {
+            return;
+        }
+        let Some(track) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
+            return;
+        };
+        if track.uri.is_empty()
+            || self.lyrics.contains_key(&track.uri)
+            || self.lyrics_failed.as_deref() == Some(track.uri.as_str())
+        {
+            return;
+        }
+        self.lyrics.insert(track.uri.clone(), None);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let lyrics = match crate::lyrics::fetch(&track).await {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    log::warn!("lyrics lookup for {} failed: {e:#}", track.uri);
+                    None
+                }
+            };
+            let _ = tx.send(Msg::Lyrics {
+                uri: track.uri,
+                lyrics,
+            });
+        });
     }
 
     pub fn refresh_playback(&self) {
@@ -1028,6 +1076,16 @@ impl App {
                 self.pending_seek = None;
                 self.playback_loaded = true;
                 self.maybe_autoconnect();
+                self.load_lyrics();
+            }
+            Msg::Lyrics { uri, lyrics } => {
+                if lyrics.is_none() {
+                    // Failed lookup: forget it so the next track change retries.
+                    self.lyrics.remove(&uri);
+                    self.lyrics_failed = Some(uri);
+                } else {
+                    self.lyrics.insert(uri, lyrics);
+                }
             }
             Msg::Me(u) => self.me = Some(u),
             Msg::Playlists(ps) => {
@@ -1242,6 +1300,14 @@ impl App {
             KeyCode::Char('r') => self.cycle_repeat(),
             KeyCode::Char('d') => self.open_devices(),
             KeyCode::Char('v') => self.viz_mode = self.viz_mode.next(),
+            KeyCode::Char('L') => {
+                self.show_lyrics = !self.show_lyrics;
+                if self.show_lyrics {
+                    self.tab = Tab::Now;
+                    self.lyrics_failed = None;
+                    self.load_lyrics();
+                }
+            }
             KeyCode::Char('T') => {
                 let next = crate::theme::th().name.next();
                 crate::theme::set(next);

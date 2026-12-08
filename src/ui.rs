@@ -213,7 +213,12 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
-    let outer = block(format!("Now Playing · {}", app.viz_mode.label()));
+    let mode = if app.show_lyrics {
+        "lyrics"
+    } else {
+        app.viz_mode.label()
+    };
+    let outer = block(format!("Now Playing · {mode}"));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     let [info, viz] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(inner);
@@ -254,6 +259,10 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     };
     f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), info);
 
+    if app.show_lyrics {
+        draw_lyrics(f, app, viz);
+        return;
+    }
     let remote = app.playback.as_ref().is_some_and(|p| p.is_playing) && !app.is_local();
     if remote {
         let msg = Paragraph::new(vec![
@@ -329,6 +338,102 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                 });
             f.render_widget(canvas, viz);
         }
+    }
+}
+
+/// Lyrics for the current track, following the song when they're time-synced.
+fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
+    use crate::lyrics::{Lyrics, current_line};
+    let centered = |lines: Vec<Line<'static>>| {
+        Paragraph::new(lines)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true })
+    };
+    let note = |text: &str| {
+        centered(vec![
+            Line::from(""),
+            Line::from(Span::styled(text.to_string(), Style::new().fg(th().dim))),
+        ])
+    };
+    let Some(track) = app.playback.as_ref().and_then(|p| p.item.as_ref()) else {
+        return f.render_widget(note("Play something to see its lyrics."), area);
+    };
+    let lyrics = match app.lyrics.get(&track.uri) {
+        Some(Some(l)) => l,
+        Some(None) => return f.render_widget(note("Looking up lyrics…"), area),
+        None if app.lyrics_failed_for(&track.uri) => {
+            return f.render_widget(
+                note("Couldn't reach the lyrics service. Press L twice to retry."),
+                area,
+            );
+        }
+        None => return f.render_widget(note("Looking up lyrics…"), area),
+    };
+    let h = area.height as usize;
+    match lyrics {
+        Lyrics::Synced(lines) => {
+            let pos = app.progress_ms();
+            let cur = current_line(lines, pos);
+            // Keep the current line a third of the way down.
+            let anchor = h / 3;
+            let start = cur.unwrap_or(0).saturating_sub(anchor);
+            let mut out: Vec<Line> = Vec::new();
+            if cur.is_none() && start == 0 {
+                out.push(Line::from(Span::styled("♪", Style::new().fg(th().dim))));
+            }
+            for (i, (_, text)) in lines.iter().enumerate().skip(start).take(h) {
+                let text = if text.is_empty() {
+                    "♪".to_string()
+                } else {
+                    text.clone()
+                };
+                let style = match cur {
+                    Some(c) if i == c => Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+                    Some(c) if i < c => Style::new().fg(th().dim),
+                    _ => Style::new().fg(th().fg),
+                };
+                out.push(Line::from(Span::styled(text, style)));
+            }
+            f.render_widget(Paragraph::new(out).alignment(Alignment::Center), area);
+        }
+        Lyrics::Plain(lines) => {
+            let mut out = vec![Line::from(Span::styled(
+                "(not time-synced)",
+                Style::new().fg(th().dim),
+            ))];
+            out.extend(
+                lines
+                    .iter()
+                    .map(|l| Line::from(Span::styled(l.clone(), Style::new().fg(th().fg)))),
+            );
+            // Scroll through plain lyrics in proportion to the song's progress.
+            let dur = track.duration_ms.max(1);
+            let total = out.len().saturating_sub(h) as u64;
+            let offset = (app.progress_ms().min(dur) * total / dur) as u16;
+            f.render_widget(
+                Paragraph::new(out)
+                    .alignment(Alignment::Center)
+                    .scroll((offset, 0)),
+                area,
+            );
+        }
+        Lyrics::Instrumental => f.render_widget(note("♪ Instrumental"), area),
+        Lyrics::NotFound => f.render_widget(note("No lyrics found for this track."), area),
+    }
+    let credit = Rect {
+        y: area.bottom().saturating_sub(1),
+        height: 1.min(area.height),
+        ..area
+    };
+    if area.height > 4 {
+        f.render_widget(
+            Line::from(Span::styled(
+                "lyrics: lrclib.net",
+                Style::new().fg(th().faint),
+            ))
+            .alignment(Alignment::Right),
+            credit,
+        );
     }
 }
 
@@ -1063,6 +1168,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("←/→", "seek"),
             ("+/-", "vol"),
             ("v", "visual"),
+            ("L", "lyrics"),
             ("d", "devices"),
         ],
         _ if app.page().is_some() => &[
@@ -1108,6 +1214,7 @@ fn draw_help(f: &mut Frame) {
         ("s / r", "shuffle / repeat"),
         ("d", "pick a playback device"),
         ("v", "cycle visualizer style"),
+        ("L", "show lyrics"),
         ("T", "cycle color theme"),
         ("/", "search"),
         ("q / ctrl-c", "quit"),
@@ -1187,7 +1294,10 @@ mod tests {
         if let Some(pb) = &mut app.playback {
             pb.is_playing = false;
         }
-        for (n, (w, h)) in [(200, 60), (100, 30), (60, 16), (20, 8)].into_iter().enumerate() {
+        for (n, (w, h)) in [(200, 60), (100, 30), (60, 16), (20, 8)]
+            .into_iter()
+            .enumerate()
+        {
             crate::theme::set(crate::theme::ThemeName::ALL[n % 4]);
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             for tab in Tab::ALL {
@@ -1284,13 +1394,54 @@ mod tests {
             "other tabs keep their pages"
         );
 
+        // Lyrics view: synced, plain, not found and loading, at several sizes.
+        {
+            use crate::lyrics::{Lyrics, parse_lrc};
+            app.pages.clear();
+            app.tab = Tab::Now;
+            app.show_lyrics = true;
+            let uri = app
+                .playback
+                .as_ref()
+                .and_then(|p| p.item.as_ref())
+                .map(|t| t.uri.clone())
+                .unwrap();
+            let synced = Lyrics::Synced(parse_lrc(
+                "[00:05.00]Don't worry\n[00:10.00]\n[00:42.00]about a thing\n[01:30.00]last line",
+            ));
+            for l in [
+                Some(synced),
+                Some(Lyrics::Plain(vec!["one".into(); 80])),
+                Some(Lyrics::NotFound),
+                Some(Lyrics::Instrumental),
+                None,
+            ] {
+                app.lyrics.insert(uri.clone(), l);
+                for (w, h) in [(120, 40), (60, 16), (24, 9)] {
+                    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    term.draw(|f| draw(f, &mut app)).unwrap();
+                }
+            }
+            app.show_lyrics = false;
+        }
+
         // IRIE_DUMP_HTML=<dir>: write a colored HTML preview of every theme.
         if let Some(dir) = std::env::var_os("IRIE_DUMP_HTML") {
             app.pages.clear();
             app.tab = Tab::Now;
             app.viz_mode = Mode::Bars;
-            app.analyzer.bands = (0..36).map(|i| (0.95 - (i as f32 / 36.0) * 0.6) * (0.75 + 0.25 * ((i as f32) * 0.9).sin().abs())).collect();
-            app.analyzer.peaks = app.analyzer.bands.iter().map(|b| (b + 0.06).min(1.0)).collect();
+            app.analyzer.bands = (0..36)
+                .map(|i| {
+                    (0.95 - (i as f32 / 36.0) * 0.6)
+                        * (0.75 + 0.25 * ((i as f32) * 0.9).sin().abs())
+                })
+                .collect();
+            app.analyzer.peaks = app
+                .analyzer
+                .bands
+                .iter()
+                .map(|b| (b + 0.06).min(1.0))
+                .collect();
             app.analyzer.level = 0.7;
             for theme in crate::theme::ThemeName::ALL {
                 crate::theme::set(theme);
@@ -1303,7 +1454,10 @@ mod tests {
                     Color::Black => "#000000".into(),
                     _ => dflt.into(),
                 };
-                let (dfg, dbg) = if matches!(theme, crate::theme::ThemeName::Dark | crate::theme::ThemeName::HalftoneDark) {
+                let (dfg, dbg) = if matches!(
+                    theme,
+                    crate::theme::ThemeName::Dark | crate::theme::ThemeName::HalftoneDark
+                ) {
                     ("#e1e1e6", "#16171a")
                 } else {
                     ("#1c1c1a", "#f4f0e6")
@@ -1312,8 +1466,16 @@ mod tests {
                 for y in 0..buf.area.height {
                     for x in 0..buf.area.width {
                         let c = &buf[(x, y)];
-                        let sym = c.symbol().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-                        let bold = if c.modifier.contains(Modifier::BOLD) { "font-weight:700;" } else { "" };
+                        let sym = c
+                            .symbol()
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        let bold = if c.modifier.contains(Modifier::BOLD) {
+                            "font-weight:700;"
+                        } else {
+                            ""
+                        };
                         html.push_str(&format!(
                             "<span style=\"color:{};background:{};{bold}\">{}</span>",
                             css(c.fg, dfg),
@@ -1324,7 +1486,11 @@ mod tests {
                     html.push('\n');
                 }
                 let path = std::path::Path::new(&dir).join(format!("{}.html", theme.label()));
-                std::fs::write(&path, format!("<pre style=\"background:{dbg};\">{html}</pre>")).unwrap();
+                std::fs::write(
+                    &path,
+                    format!("<pre style=\"background:{dbg};\">{html}</pre>"),
+                )
+                .unwrap();
             }
         }
     }

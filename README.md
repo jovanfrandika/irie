@@ -32,6 +32,9 @@ and start or join a Spotify Jam without leaving the terminal.
   bars, mirrored bars, oscilloscope), adjusted for the audio output delay so it
   stays in sync with what you hear. With the web player on macOS 14.2+, irie
   listens to its own player's output, after asking once for permission.
+- **Lyrics**: press `L` for time-synced lyrics that follow the song, from
+  [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
+  track's title, artist, album and length are sent to look them up.
 - **Library**: your playlists and Liked Songs. Open one, play from any track, or
   queue tracks.
 - **Search**: tracks, artists, albums and playlists.
@@ -101,6 +104,7 @@ irie logout
 | `d` | choose playback device |
 | `v` | cycle visualizer style |
 | `T` | cycle color theme |
+| `L` | show lyrics instead of the visualizer |
 | `/` | search |
 | `j` `k` `↑` `↓` `g` `G` | move in lists |
 | `enter` | play / open |

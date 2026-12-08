@@ -7,6 +7,7 @@ mod config;
 mod engine;
 mod hostproc;
 mod jam;
+mod lyrics;
 mod oauth;
 mod theme;
 mod ui;
