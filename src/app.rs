@@ -1242,6 +1242,14 @@ impl App {
             KeyCode::Char('r') => self.cycle_repeat(),
             KeyCode::Char('d') => self.open_devices(),
             KeyCode::Char('v') => self.viz_mode = self.viz_mode.next(),
+            KeyCode::Char('T') => {
+                let next = crate::theme::th().name.next();
+                crate::theme::set(next);
+                self.info(format!(
+                    "Theme: {0} (add theme = \"{0}\" to your config to keep it)",
+                    next.label()
+                ));
+            }
             KeyCode::Char('/') => {
                 self.set_tab(Tab::Search);
                 self.search_editing = true;

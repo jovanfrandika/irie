@@ -2,6 +2,7 @@
 
 use crate::api::{Track, fmt_ms};
 use crate::app::{App, Item, Page, PageKind, Prompt, Tab};
+use crate::theme::{halftone_cell, th};
 use crate::visualizer::Mode;
 use ratatui::{
     Frame,
@@ -17,33 +18,30 @@ use ratatui::{
     },
 };
 
-const GREEN: Color = Color::Rgb(30, 215, 96);
-const GOLD: Color = Color::Rgb(250, 200, 40);
-const RED: Color = Color::Rgb(230, 60, 50);
-const DIM: Color = Color::Rgb(120, 120, 130);
-const FG: Color = Color::Rgb(225, 225, 230);
-const SEL_BG: Color = Color::Rgb(45, 52, 48);
-
 fn block(title: impl std::fmt::Display) -> Block<'static> {
     Block::default()
+        .style(Style::new().bg(th().bg).fg(th().fg))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(Color::Rgb(70, 75, 80)))
+        .border_style(Style::new().fg(th().border))
         .title(Span::styled(
             format!(" {title} "),
-            Style::new().fg(GREEN).bold(),
+            Style::new().fg(th().accent).bold(),
         ))
 }
 
 fn highlight() -> Style {
     Style::new()
-        .bg(SEL_BG)
-        .fg(Color::White)
+        .bg(th().sel_bg)
+        .fg(th().sel_fg)
         .add_modifier(Modifier::BOLD)
 }
 
 /// Green → gold → red, by height fraction 0..1.
 fn rasta(t: f32) -> Color {
+    if th().halftone {
+        return th().fg;
+    }
     let lerp = |a: Color, b: Color, t: f32| {
         let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (a, b) else {
             return a;
@@ -52,9 +50,9 @@ fn rasta(t: f32) -> Color {
         Color::Rgb(m(r1, r2), m(g1, g2), m(b1, b2))
     };
     if t < 0.55 {
-        lerp(GREEN, GOLD, t / 0.55)
+        lerp(th().accent, th().gold, t / 0.55)
     } else {
-        lerp(GOLD, RED, (t - 0.55) / 0.45)
+        lerp(th().gold, th().red, (t - 0.55) / 0.45)
     }
 }
 
@@ -70,6 +68,10 @@ fn popup(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    f.render_widget(
+        Block::new().style(Style::new().bg(th().bg).fg(th().fg)),
+        f.area(),
+    );
     let [header, body, player, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(5),
@@ -111,15 +113,15 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
         f.render_widget(Clear, area);
         let rows = devs.iter().map(|d| {
             Row::new(vec![
-                Cell::from(if d.is_active { "●" } else { " " }).style(Style::new().fg(GREEN)),
+                Cell::from(if d.is_active { "●" } else { " " }).style(Style::new().fg(th().accent)),
                 Cell::from(d.name.clone()),
-                Cell::from(d.kind.to_lowercase()).style(Style::new().fg(DIM)),
+                Cell::from(d.kind.to_lowercase()).style(Style::new().fg(th().dim)),
                 Cell::from(
                     d.volume_percent
                         .map(|v| format!("{v}%"))
                         .unwrap_or_default(),
                 )
-                .style(Style::new().fg(DIM)),
+                .style(Style::new().fg(th().dim)),
             ])
         });
         let t = Table::new(
@@ -147,7 +149,7 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
             Line::from(vec![
                 Span::raw(" "),
                 Span::raw(buf.as_str()),
-                Span::styled("▏", Style::new().fg(GREEN)),
+                Span::styled("▏", Style::new().fg(th().accent)),
             ]),
         ])
         .block(block(title));
@@ -168,10 +170,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     .areas(area);
     f.render_widget(
         Line::from(vec![
-            Span::styled(" i", Style::new().fg(GREEN).bold()),
-            Span::styled("r", Style::new().fg(GOLD).bold()),
-            Span::styled("i", Style::new().fg(RED).bold()),
-            Span::styled("e ", Style::new().fg(GREEN).bold()),
+            Span::styled(" i", Style::new().fg(th().accent).bold()),
+            Span::styled("r", Style::new().fg(th().gold).bold()),
+            Span::styled("i", Style::new().fg(th().red).bold()),
+            Span::styled("e ", Style::new().fg(th().accent).bold()),
         ]),
         logo,
     );
@@ -183,24 +185,26 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(
         Tabs::new(titles)
             .select(idx)
-            .style(Style::new().fg(DIM))
-            .highlight_style(Style::new().fg(GREEN).bold().underlined())
-            .divider(Span::styled("│", Style::new().fg(Color::Rgb(60, 60, 60)))),
+            .style(Style::new().fg(th().dim))
+            .highlight_style(Style::new().fg(th().accent).bold().underlined())
+            .divider(Span::styled("│", Style::new().fg(th().faint))),
         tabs,
     );
     let device = app.playback.as_ref().and_then(|p| p.device.as_ref());
     let (txt, color) = match (device, &app.engine_error) {
-        (_, Some(_)) => ("audio engine offline".to_string(), RED),
-        (Some(d), _) if app.is_local() => (format!("♪ {}", d.name), GREEN),
-        (Some(d), _) => (format!("⇢ {}", d.name), GOLD),
-        (None, _) if app.device_id.is_some() => (format!("♪ {} ready", app.device_name), DIM),
-        (None, _) if app.speaker.is_some() => (format!("♪ starting {}…", app.device_name), DIM),
-        (None, _) => ("no active device".to_string(), DIM),
+        (_, Some(_)) => ("audio engine offline".to_string(), th().red),
+        (Some(d), _) if app.is_local() => (format!("♪ {}", d.name), th().accent),
+        (Some(d), _) => (format!("⇢ {}", d.name), th().gold),
+        (None, _) if app.device_id.is_some() => (format!("♪ {} ready", app.device_name), th().dim),
+        (None, _) if app.speaker.is_some() => {
+            (format!("♪ starting {}…", app.device_name), th().dim)
+        }
+        (None, _) => ("no active device".to_string(), th().dim),
     };
     let jam = if app.jam.is_some() { "◉ jam  " } else { "" };
     f.render_widget(
         Line::from(vec![
-            Span::styled(jam, Style::new().fg(RED).bold()),
+            Span::styled(jam, Style::new().fg(th().red).bold()),
             Span::styled(txt, Style::new().fg(color)),
         ])
         .alignment(Alignment::Right),
@@ -218,9 +222,9 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
         Some(t) => vec![
             Line::from(Span::styled(
                 t.name.clone(),
-                Style::new().fg(Color::White).bold(),
+                Style::new().fg(th().strong).bold(),
             )),
-            Line::from(Span::styled(t.artist_line(), Style::new().fg(GREEN))),
+            Line::from(Span::styled(t.artist_line(), Style::new().fg(th().accent))),
             Line::from(Span::styled(
                 {
                     let album = t.album_name();
@@ -234,17 +238,17 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                         _ => album.to_string(),
                     }
                 },
-                Style::new().fg(DIM),
+                Style::new().fg(th().dim),
             )),
         ],
         None => vec![
             Line::from(Span::styled(
                 "Nothing playing",
-                Style::new().fg(Color::White).bold(),
+                Style::new().fg(th().strong).bold(),
             )),
             Line::from(Span::styled(
                 "Pick something from Library (2) or Search (/).",
-                Style::new().fg(DIM),
+                Style::new().fg(th().dim),
             )),
         ],
     };
@@ -256,11 +260,11 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
             Line::from(""),
             Line::from(Span::styled(
                 "Playing on another device",
-                Style::new().fg(GOLD),
+                Style::new().fg(th().gold),
             )),
             Line::from(Span::styled(
                 "The visualizer reacts to audio played by irie. Press d to listen here.",
-                Style::new().fg(DIM),
+                Style::new().fg(th().dim),
             )),
         ])
         .alignment(Alignment::Center)
@@ -273,9 +277,9 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
             Line::from(""),
             Line::from(Span::styled(
                 "♪ playing through irie's web player",
-                Style::new().fg(GREEN),
+                Style::new().fg(th().accent),
             )),
-            Line::from(Span::styled(reason.to_string(), Style::new().fg(DIM))),
+            Line::from(Span::styled(reason.to_string(), Style::new().fg(th().dim))),
         ])
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true });
@@ -353,15 +357,23 @@ impl Widget for Spectrum<'_> {
                 let cells = (b * half as f32).round() as usize;
                 let mid = area.y as usize + half;
                 for r in 0..cells.min(half) {
-                    let color = rasta(r as f32 / half.max(1) as f32);
+                    let frac = r as f32 / half.max(1) as f32;
+                    let color = rasta(frac);
+                    let sym = if th().halftone {
+                        halftone_cell(frac)
+                    } else {
+                        "█"
+                    };
                     for dx in 0..2 {
                         if let Some(c) = buf.cell_mut((x + dx, (mid - 1 - r) as u16)) {
-                            c.set_symbol("█").set_fg(color);
+                            c.set_symbol(sym).set_fg(color);
                         }
                         if mid + r < area.bottom() as usize
                             && let Some(c) = buf.cell_mut((x + dx, (mid + r) as u16))
                         {
-                            c.set_symbol("▀").set_fg(color).set_bg(Color::Reset);
+                            c.set_symbol(if th().halftone { "░" } else { "▀" })
+                                .set_fg(color)
+                                .set_bg(th().bg);
                             c.modifier = Modifier::DIM;
                         }
                     }
@@ -375,10 +387,16 @@ impl Widget for Spectrum<'_> {
                     break;
                 }
                 let y = area.bottom() - 1 - r as u16;
-                let color = rasta(r as f32 / h as f32);
+                let frac = r as f32 / h as f32;
+                let color = rasta(frac);
+                let sym = if th().halftone && filled == 8 {
+                    halftone_cell(frac)
+                } else {
+                    EIGHTHS[filled]
+                };
                 for dx in 0..2 {
                     if let Some(c) = buf.cell_mut((x + dx, y)) {
-                        c.set_symbol(EIGHTHS[filled]).set_fg(color);
+                        c.set_symbol(sym).set_fg(color);
                     }
                 }
             }
@@ -388,7 +406,7 @@ impl Widget for Spectrum<'_> {
                 let y = area.bottom() - 1 - pr as u16;
                 for dx in 0..2 {
                     if let Some(c) = buf.cell_mut((x + dx, y)) {
-                        c.set_symbol("▔").set_fg(Color::Rgb(200, 200, 200));
+                        c.set_symbol("▔").set_fg(th().peak);
                     }
                 }
             }
@@ -400,26 +418,26 @@ fn track_rows<'a>(tracks: &'a [Track], current: Option<&'a str>) -> impl Iterato
     tracks.iter().enumerate().map(move |(i, t)| {
         let playing = current == Some(t.uri.as_str());
         let num = if playing {
-            Span::styled("♪", Style::new().fg(GREEN))
+            Span::styled("♪", Style::new().fg(th().accent))
         } else {
-            Span::styled(format!("{}", i + 1), Style::new().fg(DIM))
+            Span::styled(format!("{}", i + 1), Style::new().fg(th().dim))
         };
         let name_style = if playing {
-            Style::new().fg(GREEN).bold()
+            Style::new().fg(th().accent).bold()
         } else {
-            Style::new().fg(FG)
+            Style::new().fg(th().fg)
         };
         let mut name = vec![Span::styled(t.name.clone(), name_style)];
         if t.explicit {
-            name.push(Span::styled(" 🅴", Style::new().fg(DIM)));
+            name.push(Span::styled(" 🅴", Style::new().fg(th().dim)));
         }
         Row::new(vec![
             Cell::from(num),
             Cell::from(Line::from(name)),
-            Cell::from(t.artist_line()).style(Style::new().fg(Color::Rgb(180, 180, 185))),
-            Cell::from(t.album_name().to_string()).style(Style::new().fg(DIM)),
+            Cell::from(t.artist_line()).style(Style::new().fg(th().muted)),
+            Cell::from(t.album_name().to_string()).style(Style::new().fg(th().dim)),
             Cell::from(Line::from(fmt_ms(t.duration_ms)).alignment(Alignment::Right))
-                .style(Style::new().fg(DIM)),
+                .style(Style::new().fg(th().dim)),
         ])
     })
 }
@@ -437,7 +455,7 @@ fn track_table<'a>(tracks: &'a [Track], current: Option<&'a str>, title: String)
     )
     .header(
         Row::new(vec!["#", "Title", "Artist", "Album", "Time"])
-            .style(Style::new().fg(DIM).add_modifier(Modifier::ITALIC)),
+            .style(Style::new().fg(th().dim).add_modifier(Modifier::ITALIC)),
     )
     .block(block(title))
     .row_highlight_style(highlight())
@@ -457,12 +475,12 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     let focus_left = app.page().is_none();
     let rows = app.library.iter().map(|it| match it {
         Item::Liked => Row::new(vec![Line::from(vec![
-            Span::styled("♥ ", Style::new().fg(RED)),
-            Span::styled("Liked Songs", Style::new().fg(FG).bold()),
+            Span::styled("♥ ", Style::new().fg(th().red)),
+            Span::styled("Liked Songs", Style::new().fg(th().fg).bold()),
         ])]),
         Item::Playlist(p) => Row::new(vec![Line::from(vec![
-            Span::styled(p.name.clone(), Style::new().fg(FG)),
-            Span::styled(format!("  {}", p.total()), Style::new().fg(DIM)),
+            Span::styled(p.name.clone(), Style::new().fg(th().fg)),
+            Span::styled(format!("  {}", p.total()), Style::new().fg(th().dim)),
         ])]),
         _ => Row::new(vec![""]),
     });
@@ -471,7 +489,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         app.library.len().saturating_sub(1)
     ));
     if focus_left {
-        lb = lb.border_style(Style::new().fg(GREEN));
+        lb = lb.border_style(Style::new().fg(th().accent));
     }
     let t = Table::new(rows, [Constraint::Min(5)])
         .block(lb)
@@ -484,9 +502,15 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         None => {
             let p = Paragraph::new(vec![
                 Line::from(""),
-                Line::from(Span::styled("Enter  open playlist", Style::new().fg(DIM))),
-                Line::from(Span::styled("P      play playlist", Style::new().fg(DIM))),
-                Line::from(Span::styled("R      refresh", Style::new().fg(DIM))),
+                Line::from(Span::styled(
+                    "Enter  open playlist",
+                    Style::new().fg(th().dim),
+                )),
+                Line::from(Span::styled(
+                    "P      play playlist",
+                    Style::new().fg(th().dim),
+                )),
+                Line::from(Span::styled("R      refresh", Style::new().fg(th().dim))),
             ])
             .alignment(Alignment::Center)
             .block(block("Tracks"));
@@ -497,38 +521,38 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
 
 /// A playlist, album or artist page.
 fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) {
-    let outer = block(page.kind.label().to_lowercase()).border_style(Style::new().fg(GREEN));
+    let outer = block(page.kind.label().to_lowercase()).border_style(Style::new().fg(th().accent));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     let [head, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(inner);
     let tag_color = match page.kind {
-        PageKind::Album => Color::Rgb(120, 170, 255),
-        PageKind::Artist => GOLD,
-        _ => RED,
+        PageKind::Album => th().blue,
+        PageKind::Artist => th().gold,
+        _ => th().red,
     };
     f.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
                 Span::styled(
                     format!(" {} ", page.kind.label()),
-                    Style::new().fg(Color::Black).bg(tag_color).bold(),
+                    Style::new().fg(th().on_tag).bg(tag_color).bold(),
                 ),
                 Span::raw("  "),
-                Span::styled(page.title.clone(), Style::new().fg(Color::White).bold()),
+                Span::styled(page.title.clone(), Style::new().fg(th().strong).bold()),
             ]),
             Line::from(Span::styled(
                 format!(" {}", page.subtitle),
-                Style::new().fg(DIM),
+                Style::new().fg(th().dim),
             )),
         ]),
         head,
     );
     if page.loading {
-        f.render_widget(Paragraph::new(" Loading…").fg(DIM), body);
+        f.render_widget(Paragraph::new(" Loading…").fg(th().dim), body);
         return;
     }
     if page.rows.is_empty() {
-        f.render_widget(Paragraph::new(" Nothing here.").fg(DIM), body);
+        f.render_widget(Paragraph::new(" Nothing here.").fg(th().dim), body);
         return;
     }
     let artist_page = page.kind == PageKind::Artist;
@@ -538,34 +562,34 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
             n += 1;
             let playing = current == Some(t.uri.as_str());
             let num = if playing {
-                Span::styled("♪", Style::new().fg(GREEN))
+                Span::styled("♪", Style::new().fg(th().accent))
             } else {
-                Span::styled(n.to_string(), Style::new().fg(DIM))
+                Span::styled(n.to_string(), Style::new().fg(th().dim))
             };
             Row::new(vec![
                 Cell::from(num),
                 Cell::from(t.name.clone()).style(if playing {
-                    Style::new().fg(GREEN).bold()
+                    Style::new().fg(th().accent).bold()
                 } else {
-                    Style::new().fg(FG)
+                    Style::new().fg(th().fg)
                 }),
-                Cell::from(t.artist_line()).style(Style::new().fg(Color::Rgb(180, 180, 185))),
+                Cell::from(t.artist_line()).style(Style::new().fg(th().muted)),
                 Cell::from(if artist_page || page.kind != PageKind::Album {
                     t.album_name().to_string()
                 } else {
                     String::new()
                 })
-                .style(Style::new().fg(DIM)),
+                .style(Style::new().fg(th().dim)),
                 Cell::from(Line::from(fmt_ms(t.duration_ms)).alignment(Alignment::Right))
-                    .style(Style::new().fg(DIM)),
+                    .style(Style::new().fg(th().dim)),
             ])
         }
         Item::Album(a) => Row::new(vec![
-            Cell::from("◎").style(Style::new().fg(Color::Rgb(120, 170, 255))),
-            Cell::from(a.name.clone()).style(Style::new().fg(FG)),
+            Cell::from("◎").style(Style::new().fg(th().blue)),
+            Cell::from(a.name.clone()).style(Style::new().fg(th().fg)),
             Cell::from(a.album_type.clone().unwrap_or_else(|| "album".into()))
-                .style(Style::new().fg(Color::Rgb(120, 170, 255))),
-            Cell::from(a.year().to_string()).style(Style::new().fg(DIM)),
+                .style(Style::new().fg(th().blue)),
+            Cell::from(a.year().to_string()).style(Style::new().fg(th().dim)),
             Cell::from(
                 Line::from(
                     a.total_tracks
@@ -574,7 +598,7 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
                 )
                 .alignment(Alignment::Right),
             )
-            .style(Style::new().fg(DIM)),
+            .style(Style::new().fg(th().dim)),
         ]),
         _ => Row::new(vec![""]),
     });
@@ -609,7 +633,7 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
             Constraint::Length(7),
         ],
     )
-    .header(Row::new(header).style(Style::new().fg(DIM).add_modifier(Modifier::ITALIC)))
+    .header(Row::new(header).style(Style::new().fg(th().dim).add_modifier(Modifier::ITALIC)))
     .row_highlight_style(highlight())
     .column_spacing(1);
     f.render_stateful_widget(t, body, &mut page.state);
@@ -620,22 +644,27 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
         Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
     let mut ib = block("Search");
     if app.search_editing {
-        ib = ib.border_style(Style::new().fg(GREEN));
+        ib = ib.border_style(Style::new().fg(th().accent));
     }
     let mut spans = vec![
-        Span::styled(" ⌕ ", Style::new().fg(GREEN)),
+        Span::styled(" ⌕ ", Style::new().fg(th().accent)),
         Span::raw(app.search_input.clone()),
     ];
     if app.search_editing {
-        spans.push(Span::styled("▏", Style::new().fg(GREEN)));
+        spans.push(Span::styled("▏", Style::new().fg(th().accent)));
     } else if app.search_input.is_empty() {
-        spans.push(Span::styled("press / or i to type", Style::new().fg(DIM)));
+        spans.push(Span::styled(
+            "press / or i to type",
+            Style::new().fg(th().dim),
+        ));
     }
     f.render_widget(Paragraph::new(Line::from(spans)).block(ib), input);
 
     if app.searching {
         f.render_widget(
-            Paragraph::new("Searching…").fg(DIM).block(block("Results")),
+            Paragraph::new("Searching…")
+                .fg(th().dim)
+                .block(block("Results")),
             results,
         );
         return;
@@ -645,14 +674,14 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
         let (kind, color, name, sub, extra) = match it {
             Item::Track(t) => (
                 "track",
-                GREEN,
+                th().accent,
                 t.name.clone(),
                 t.artist_line(),
                 fmt_ms(t.duration_ms),
             ),
             Item::Artist(a) => (
                 "artist",
-                GOLD,
+                th().gold,
                 a.name.clone(),
                 a.genres
                     .iter()
@@ -664,7 +693,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
             ),
             Item::Album(a) => (
                 "album",
-                Color::Rgb(120, 170, 255),
+                th().blue,
                 a.name.clone(),
                 a.artists
                     .iter()
@@ -678,7 +707,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
             ),
             Item::Playlist(p) => (
                 "playlist",
-                RED,
+                th().red,
                 p.name.clone(),
                 p.owner
                     .as_ref()
@@ -686,18 +715,19 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
                     .unwrap_or_default(),
                 format!("{} tracks", p.total()),
             ),
-            Item::Liked => ("", DIM, String::new(), String::new(), String::new()),
+            Item::Liked => ("", th().dim, String::new(), String::new(), String::new()),
         };
         let playing = matches!(it, Item::Track(t) if Some(&t.uri) == cur.as_ref());
         Row::new(vec![
             Cell::from(kind).style(Style::new().fg(color)),
             Cell::from(name).style(if playing {
-                Style::new().fg(GREEN).bold()
+                Style::new().fg(th().accent).bold()
             } else {
-                Style::new().fg(FG)
+                Style::new().fg(th().fg)
             }),
-            Cell::from(sub).style(Style::new().fg(Color::Rgb(180, 180, 185))),
-            Cell::from(Line::from(extra).alignment(Alignment::Right)).style(Style::new().fg(DIM)),
+            Cell::from(sub).style(Style::new().fg(th().muted)),
+            Cell::from(Line::from(extra).alignment(Alignment::Right))
+                .style(Style::new().fg(th().dim)),
         ])
     });
     let t = Table::new(
@@ -722,11 +752,11 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let now_line = match &cur {
         Some(t) => Line::from(vec![
-            Span::styled(" ♪ ", Style::new().fg(GREEN)),
-            Span::styled(t.name.clone(), Style::new().fg(Color::White).bold()),
-            Span::styled(format!("  {}", t.artist_line()), Style::new().fg(DIM)),
+            Span::styled(" ♪ ", Style::new().fg(th().accent)),
+            Span::styled(t.name.clone(), Style::new().fg(th().strong).bold()),
+            Span::styled(format!("  {}", t.artist_line()), Style::new().fg(th().dim)),
         ]),
-        None => Line::from(Span::styled(" Nothing playing", Style::new().fg(DIM))),
+        None => Line::from(Span::styled(" Nothing playing", Style::new().fg(th().dim))),
     };
     f.render_widget(Paragraph::new(now_line).block(block("Now")), now);
     let t = track_table(&list, None, format!("Up next ({})", list.len()));
@@ -742,15 +772,15 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
 
     let kv = |k: &str, v: String| {
         Line::from(vec![
-            Span::styled(format!("{k:<10}"), Style::new().fg(DIM)),
-            Span::styled(v, Style::new().fg(FG)),
+            Span::styled(format!("{k:<10}"), Style::new().fg(th().dim)),
+            Span::styled(v, Style::new().fg(th().fg)),
         ])
     };
     let lines = match &app.me {
         Some(u) => vec![
             Line::from(Span::styled(
                 u.name().to_string(),
-                Style::new().fg(Color::White).bold(),
+                Style::new().fg(th().strong).bold(),
             )),
             Line::from(""),
             kv("username", u.id.clone()),
@@ -765,15 +795,19 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
             ),
             kv("email", u.email.clone().unwrap_or_else(|| "—".into())),
         ],
-        None => vec![Line::from(Span::styled("Loading…", Style::new().fg(DIM)))],
+        None => vec![Line::from(Span::styled(
+            "Loading…",
+            Style::new().fg(th().dim),
+        ))],
     };
     f.render_widget(Paragraph::new(lines).block(block("Profile")), card);
 
     let rows = app.top_artists.iter().enumerate().map(|(i, a)| {
         Row::new(vec![
-            Cell::from(format!("{}", i + 1)).style(Style::new().fg(DIM)),
-            Cell::from(a.name.clone()).style(Style::new().fg(FG)),
-            Cell::from(a.genres.first().cloned().unwrap_or_default()).style(Style::new().fg(DIM)),
+            Cell::from(format!("{}", i + 1)).style(Style::new().fg(th().dim)),
+            Cell::from(a.name.clone()).style(Style::new().fg(th().fg)),
+            Cell::from(a.genres.first().cloned().unwrap_or_default())
+                .style(Style::new().fg(th().dim)),
         ])
     });
     f.render_widget(
@@ -809,50 +843,50 @@ fn draw_jam(f: &mut Frame, app: &mut App, area: Rect) {
 
     let key = |k: &str, d: &str| {
         Line::from(vec![
-            Span::styled(format!("{k:>3}  "), Style::new().fg(GREEN).bold()),
-            Span::styled(d.to_string(), Style::new().fg(FG)),
+            Span::styled(format!("{k:>3}  "), Style::new().fg(th().accent).bold()),
+            Span::styled(d.to_string(), Style::new().fg(th().fg)),
         ])
     };
     let mut lines = vec![Line::from("")];
     if app.jam_client.is_none() {
         lines.push(Line::from(Span::styled(
             "Connecting to Spotify…",
-            Style::new().fg(DIM),
+            Style::new().fg(th().dim),
         )));
     } else if app.jam_busy {
         lines.push(Line::from(Span::styled(
             "Talking to Spotify…",
-            Style::new().fg(DIM),
+            Style::new().fg(th().dim),
         )));
     } else if let Some(j) = &app.jam {
         lines.push(Line::from(vec![
-            Span::styled("◉ ", Style::new().fg(RED)),
+            Span::styled("◉ ", Style::new().fg(th().red)),
             Span::styled(
                 if j.is_host {
                     "You're hosting a Jam"
                 } else {
                     "You're in a Jam"
                 },
-                Style::new().fg(Color::White).bold(),
+                Style::new().fg(th().strong).bold(),
             ),
         ]));
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("invite  ", Style::new().fg(DIM)),
-            Span::styled(j.link(), Style::new().fg(GOLD).underlined()),
+            Span::styled("invite  ", Style::new().fg(th().dim)),
+            Span::styled(j.link(), Style::new().fg(th().gold).underlined()),
         ]));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("listening ({})", j.members.len()),
-            Style::new().fg(DIM),
+            Style::new().fg(th().dim),
         )));
         for m in &j.members {
             let mut s = vec![
                 Span::raw("  • "),
-                Span::styled(m.name.clone(), Style::new().fg(FG)),
+                Span::styled(m.name.clone(), Style::new().fg(th().fg)),
             ];
             if m.is_host {
-                s.push(Span::styled("  host", Style::new().fg(GOLD)));
+                s.push(Span::styled("  host", Style::new().fg(th().gold)));
             }
             lines.push(Line::from(s));
         }
@@ -870,16 +904,16 @@ fn draw_jam(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             "Friends can add to the queue from their own Spotify app; it shows up in Queue (4).",
-            Style::new().fg(DIM),
+            Style::new().fg(th().dim),
         )));
     } else {
         lines.push(Line::from(Span::styled(
             "Listen together in real time.",
-            Style::new().fg(Color::White).bold(),
+            Style::new().fg(th().strong).bold(),
         )));
         lines.push(Line::from(Span::styled(
             "Start a Jam from what's playing and share the link, or join a friend's.",
-            Style::new().fg(DIM),
+            Style::new().fg(th().dim),
         )));
         lines.push(Line::from(""));
         lines.push(key("c", "start a Jam"));
@@ -897,9 +931,10 @@ fn draw_jam(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     let b = Block::default()
+        .style(Style::new().bg(th().bg).fg(th().fg))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(Color::Rgb(70, 75, 80)));
+        .border_style(Style::new().fg(th().border));
     let inner = b.inner(area);
     f.render_widget(b, area);
     let [l1, l2, l3] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
@@ -911,28 +946,28 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
 
     let mut left = vec![Span::styled(
         format!(" {icon} "),
-        Style::new().fg(GREEN).bold(),
+        Style::new().fg(th().accent).bold(),
     )];
     match track {
         Some(t) => {
             left.push(Span::styled(
                 t.name.clone(),
-                Style::new().fg(Color::White).bold(),
+                Style::new().fg(th().strong).bold(),
             ));
             left.push(Span::styled(
                 format!("  {}", t.artist_line()),
-                Style::new().fg(Color::Rgb(180, 180, 185)),
+                Style::new().fg(th().muted),
             ));
         }
-        None => left.push(Span::styled("Not playing", Style::new().fg(DIM))),
+        None => left.push(Span::styled("Not playing", Style::new().fg(th().dim))),
     }
     let shuffle = pb.is_some_and(|p| p.shuffle_state);
     let repeat = pb.map(|p| p.repeat_state.as_str()).unwrap_or("off");
     let on = |b: bool| {
         if b {
-            Style::new().fg(GREEN).bold()
+            Style::new().fg(th().accent).bold()
         } else {
-            Style::new().fg(DIM)
+            Style::new().fg(th().dim)
         }
     };
     let vol = app
@@ -949,7 +984,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
             },
             on(repeat != "off"),
         ),
-        Span::styled(vol, Style::new().fg(FG)),
+        Span::styled(vol, Style::new().fg(th().fg)),
     ])
     .alignment(Alignment::Right);
     let [ll, lr] = Layout::horizontal([Constraint::Min(10), Constraint::Length(34)]).areas(l1);
@@ -969,18 +1004,18 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
         Constraint::Length(9),
     ])
     .areas(l2);
-    f.render_widget(Line::from(format!("{:>8}", fmt_ms(pos))).fg(DIM), t0);
+    f.render_widget(Line::from(format!("{:>8}", fmt_ms(pos))).fg(th().dim), t0);
     f.render_widget(
         LineGauge::default()
             .ratio(ratio)
             .label("")
-            .filled_style(Style::new().fg(GREEN))
-            .unfilled_style(Style::new().fg(Color::Rgb(60, 60, 65)))
+            .filled_style(Style::new().fg(th().accent))
+            .unfilled_style(Style::new().fg(th().faint))
             .filled_symbol("━")
             .unfilled_symbol("─"),
         gauge,
     );
-    f.render_widget(Line::from(format!(" {}", fmt_ms(dur))).fg(DIM), t1);
+    f.render_widget(Line::from(format!(" {}", fmt_ms(dur))).fg(th().dim), t1);
 
     // Tiny level meter + context.
     let level = (app.analyzer.level * 12.0).round() as usize;
@@ -991,7 +1026,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(if i < level {
                     rasta(i as f32 / 12.0)
                 } else {
-                    Color::Rgb(55, 55, 60)
+                    th().faint
                 }),
             )
         })
@@ -1003,7 +1038,10 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     let mut l3s = vec![Span::raw(" ")];
     l3s.extend(meter);
     if !ctx.is_empty() {
-        l3s.push(Span::styled(format!("   from {ctx}"), Style::new().fg(DIM)));
+        l3s.push(Span::styled(
+            format!("   from {ctx}"),
+            Style::new().fg(th().dim),
+        ));
     }
     f.render_widget(Line::from(l3s), l3);
 }
@@ -1011,9 +1049,9 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if let Some((msg, err, _)) = &app.status {
         let style = if *err {
-            Style::new().fg(RED)
+            Style::new().fg(th().red)
         } else {
-            Style::new().fg(GOLD)
+            Style::new().fg(th().gold)
         };
         f.render_widget(Line::from(Span::styled(format!(" {msg}"), style)), area);
         return;
@@ -1053,8 +1091,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     };
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in hints.iter().chain(&[("?", "help"), ("q", "quit")]) {
-        spans.push(Span::styled(*k, Style::new().fg(GREEN)));
-        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(DIM)));
+        spans.push(Span::styled(*k, Style::new().fg(th().accent)));
+        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(th().dim)));
     }
     f.render_widget(Line::from(spans), area);
 }
@@ -1070,6 +1108,7 @@ fn draw_help(f: &mut Frame) {
         ("s / r", "shuffle / repeat"),
         ("d", "pick a playback device"),
         ("v", "cycle visualizer style"),
+        ("T", "cycle color theme"),
         ("/", "search"),
         ("q / ctrl-c", "quit"),
         ("", ""),
@@ -1087,11 +1126,11 @@ fn draw_help(f: &mut Frame) {
         .iter()
         .map(|(k, d)| {
             if d.is_empty() {
-                Line::from(Span::styled(*k, Style::new().fg(GOLD).bold()))
+                Line::from(Span::styled(*k, Style::new().fg(th().gold).bold()))
             } else {
                 Line::from(vec![
-                    Span::styled(format!("  {k:<14}"), Style::new().fg(GREEN)),
-                    Span::styled(*d, Style::new().fg(FG)),
+                    Span::styled(format!("  {k:<14}"), Style::new().fg(th().accent)),
+                    Span::styled(*d, Style::new().fg(th().fg)),
                 ])
             }
         })
@@ -1148,7 +1187,8 @@ mod tests {
         if let Some(pb) = &mut app.playback {
             pb.is_playing = false;
         }
-        for (w, h) in [(200, 60), (100, 30), (60, 16), (20, 8)] {
+        for (n, (w, h)) in [(200, 60), (100, 30), (60, 16), (20, 8)].into_iter().enumerate() {
+            crate::theme::set(crate::theme::ThemeName::ALL[n % 4]);
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             for tab in Tab::ALL {
                 app.tab = tab;
@@ -1244,19 +1284,47 @@ mod tests {
             "other tabs keep their pages"
         );
 
-        if std::env::var_os("IRIE_DUMP").is_some() {
-            let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
-            for tab in [Tab::Now, Tab::Profile] {
-                app.tab = tab;
-                app.viz_mode = Mode::Bars;
+        // IRIE_DUMP_HTML=<dir>: write a colored HTML preview of every theme.
+        if let Some(dir) = std::env::var_os("IRIE_DUMP_HTML") {
+            app.pages.clear();
+            app.tab = Tab::Now;
+            app.viz_mode = Mode::Bars;
+            app.analyzer.bands = (0..36).map(|i| (0.95 - (i as f32 / 36.0) * 0.6) * (0.75 + 0.25 * ((i as f32) * 0.9).sin().abs())).collect();
+            app.analyzer.peaks = app.analyzer.bands.iter().map(|b| (b + 0.06).min(1.0)).collect();
+            app.analyzer.level = 0.7;
+            for theme in crate::theme::ThemeName::ALL {
+                crate::theme::set(theme);
+                let mut term = Terminal::new(TestBackend::new(110, 28)).unwrap();
                 term.draw(|f| draw(f, &mut app)).unwrap();
                 let buf = term.backend().buffer().clone();
+                let css = |c: Color, dflt: &str| match c {
+                    Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+                    Color::White => "#ffffff".into(),
+                    Color::Black => "#000000".into(),
+                    _ => dflt.into(),
+                };
+                let (dfg, dbg) = if matches!(theme, crate::theme::ThemeName::Dark | crate::theme::ThemeName::HalftoneDark) {
+                    ("#e1e1e6", "#16171a")
+                } else {
+                    ("#1c1c1a", "#f4f0e6")
+                };
+                let mut html = String::new();
                 for y in 0..buf.area.height {
-                    let line: String = (0..buf.area.width)
-                        .map(|x| buf[(x, y)].symbol().to_string())
-                        .collect();
-                    println!("{line}");
+                    for x in 0..buf.area.width {
+                        let c = &buf[(x, y)];
+                        let sym = c.symbol().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                        let bold = if c.modifier.contains(Modifier::BOLD) { "font-weight:700;" } else { "" };
+                        html.push_str(&format!(
+                            "<span style=\"color:{};background:{};{bold}\">{}</span>",
+                            css(c.fg, dfg),
+                            css(c.bg, dbg),
+                            if sym.is_empty() { " ".into() } else { sym }
+                        ));
+                    }
+                    html.push('\n');
                 }
+                let path = std::path::Path::new(&dir).join(format!("{}.html", theme.label()));
+                std::fs::write(&path, format!("<pre style=\"background:{dbg};\">{html}</pre>")).unwrap();
             }
         }
     }

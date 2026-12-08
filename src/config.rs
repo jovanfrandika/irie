@@ -37,6 +37,8 @@ pub struct Config {
     pub backend: Backend,
     /// Page that hosts the web player.
     pub player_url: String,
+    /// Color theme: "dark", "light", "halftone-dark" or "halftone-light".
+    pub theme: crate::theme::ThemeName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,7 @@ impl Default for Config {
             autoconnect: true,
             backend: Backend::Auto,
             player_url: "https://irie.frandika.com/player".into(),
+            theme: crate::theme::ThemeName::Dark,
         }
     }
 }

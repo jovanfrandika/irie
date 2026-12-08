@@ -8,6 +8,7 @@ mod engine;
 mod hostproc;
 mod jam;
 mod oauth;
+mod theme;
 mod ui;
 mod visualizer;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -123,6 +124,7 @@ async fn run() -> Result<()> {
     if let Ok(name) = std::env::var("IRIE_DEVICE_NAME") {
         cfg.device_name = name;
     }
+    theme::set(cfg.theme);
     init_logging(&paths, cli.cmd.is_some());
 
     match cli.cmd {

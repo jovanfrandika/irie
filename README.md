@@ -100,6 +100,7 @@ irie logout
 | `s` / `r` | shuffle / cycle repeat |
 | `d` | choose playback device |
 | `v` | cycle visualizer style |
+| `T` | cycle color theme |
 | `/` | search |
 | `j` `k` `↑` `↓` `g` `G` | move in lists |
 | `enter` | play / open |
@@ -173,6 +174,17 @@ from its own clients: **Jam**, and the **librespot audio backend** (Linux, or
 
 Apps in Spotify's development mode only work for the accounts you add under
 **User Management** in the dashboard (your own account works automatically).
+
+## Themes
+
+Set `theme` in the config, or press `T` to try them while irie runs:
+
+| Theme | Look |
+| --- | --- |
+| `dark` (default) | colors on your terminal's own background |
+| `light` | dark text on an off-white background |
+| `halftone-dark` | monochrome ink on your terminal's background; the visualizer is shaded with dot patterns |
+| `halftone-light` | black ink on newsprint-colored paper, with the same dot shading |
 
 ## Audio backends
 
