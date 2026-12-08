@@ -131,6 +131,7 @@ impl Page {
 pub enum Msg {
     Playback(Option<PlaybackState>),
     Me(User),
+    Counts(crate::api::LibraryCounts),
     Playlists(Vec<Playlist>),
     Page {
         key: String,
@@ -182,6 +183,7 @@ pub struct App {
     pending_seek: Option<(u64, Instant)>,
 
     pub me: Option<User>,
+    pub counts: Option<crate::api::LibraryCounts>,
     pub top_range: TimeRange,
     pub top_artists: Vec<Artist>,
     pub top_tracks: Vec<Track>,
@@ -263,6 +265,7 @@ impl App {
             playback_at: Instant::now(),
             pending_seek: None,
             me: None,
+            counts: None,
             top_range: TimeRange::Short,
             top_artists: vec![],
             top_tracks: vec![],
@@ -329,6 +332,8 @@ impl App {
     pub fn startup(&mut self) {
         let api = self.api.clone();
         self.spawn(async move { Ok(Msg::Me(api.me().await?)) });
+        let api = self.api.clone();
+        self.spawn(async move { Ok(Msg::Counts(api.library_counts().await)) });
         self.load_playlists();
         self.refresh_playback();
         self.load_top();
@@ -1088,6 +1093,7 @@ impl App {
                 }
             }
             Msg::Me(u) => self.me = Some(u),
+            Msg::Counts(c) => self.counts = Some(c),
             Msg::Playlists(ps) => {
                 self.library = std::iter::once(Item::Liked)
                     .chain(ps.into_iter().map(Item::Playlist))

@@ -873,38 +873,69 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(38), Constraint::Min(30)]).areas(area);
-    let [card, artists] = Layout::vertical([Constraint::Length(9), Constraint::Min(3)]).areas(left);
-
     let kv = |k: &str, v: String| {
         Line::from(vec![
-            Span::styled(format!("{k:<10}"), Style::new().fg(th().dim)),
+            Span::styled(format!("{k:<12}"), Style::new().fg(th().dim)),
             Span::styled(v, Style::new().fg(th().fg)),
         ])
     };
-    let lines = match &app.me {
-        Some(u) => vec![
-            Line::from(Span::styled(
-                u.name().to_string(),
-                Style::new().fg(th().strong).bold(),
-            )),
-            Line::from(""),
-            kv("username", u.id.clone()),
-            kv("plan", u.product.clone().unwrap_or_else(|| "—".into())),
-            kv("country", u.country.clone().unwrap_or_else(|| "—".into())),
-            kv(
-                "followers",
-                u.followers
-                    .as_ref()
-                    .map(|f| f.total.to_string())
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            kv("email", u.email.clone().unwrap_or_else(|| "—".into())),
-        ],
+    // Only show what Spotify actually returns: development-mode apps no
+    // longer get plan, country, followers or email.
+    let mut lines = match &app.me {
+        Some(u) => {
+            let mut l = vec![
+                Line::from(Span::styled(
+                    u.name().to_string(),
+                    Style::new().fg(th().strong).bold(),
+                )),
+                Line::from(""),
+                kv("username", u.id.clone()),
+            ];
+            let opt = [
+                ("plan", u.product.clone()),
+                ("country", u.country.clone()),
+                (
+                    "followers",
+                    u.followers.as_ref().map(|f| f.total.to_string()),
+                ),
+                ("email", u.email.clone()),
+            ];
+            l.extend(opt.into_iter().filter_map(|(k, v)| v.map(|v| kv(k, v))));
+            l
+        }
         None => vec![Line::from(Span::styled(
             "Loading…",
             Style::new().fg(th().dim),
         ))],
     };
+    if let Some(c) = &app.counts {
+        lines.push(Line::from(""));
+        let rows = [
+            ("playlists", c.playlists),
+            ("liked songs", c.liked),
+            ("albums", c.albums),
+            ("shows", c.shows),
+            ("following", c.following.filter(|n| *n > 0)),
+        ];
+        lines.extend(
+            rows.into_iter()
+                .filter_map(|(k, v)| v.map(|n| kv(k, n.to_string()))),
+        );
+    }
+    if let Some(url) = app
+        .me
+        .as_ref()
+        .and_then(|u| u.external_urls.as_ref()?.spotify.clone())
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            url.trim_start_matches("https://").to_string(),
+            Style::new().fg(th().dim).underlined(),
+        )));
+    }
+    let card_h = (lines.len() as u16 + 2).max(5);
+    let [card, artists] =
+        Layout::vertical([Constraint::Length(card_h), Constraint::Min(3)]).areas(left);
     f.render_widget(Paragraph::new(lines).block(block("Profile")), card);
 
     let rows = app.top_artists.iter().enumerate().map(|(i, a)| {
@@ -1393,6 +1424,44 @@ mod tests {
             1,
             "other tabs keep their pages"
         );
+
+        // Profile: only the fields Spotify returns, plus library counts.
+        app.me = Some(crate::api::User {
+            id: "8f3qasq4layqcxin5yd6i6bx2".into(),
+            display_name: Some("Jovan".into()),
+            external_urls: Some(crate::api::ExternalUrls {
+                spotify: Some("https://open.spotify.com/user/8f3qasq4layqcxin5yd6i6bx2".into()),
+            }),
+            ..Default::default()
+        });
+        app.counts = Some(crate::api::LibraryCounts {
+            playlists: Some(12),
+            liked: Some(39),
+            albums: Some(162),
+            shows: Some(2),
+            following: Some(0),
+        });
+        app.pages.clear();
+        app.tab = Tab::Profile;
+        let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(screen.contains("liked songs 39") && screen.contains("albums      162"));
+        assert!(
+            !screen.contains("email") && !screen.contains("following"),
+            "hides missing and zero fields"
+        );
+        if std::env::var_os("IRIE_DUMP").is_some() {
+            println!("{screen}");
+        }
 
         // Lyrics view: synced, plain, not found and loading, at several sizes.
         {

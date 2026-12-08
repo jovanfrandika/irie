@@ -44,6 +44,23 @@ pub struct User {
     pub product: Option<String>,
     pub followers: Option<Followers>,
     pub uri: String,
+    pub external_urls: Option<ExternalUrls>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExternalUrls {
+    pub spotify: Option<String>,
+}
+
+/// Library sizes; `None` when Spotify doesn't return a count.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryCounts {
+    pub playlists: Option<u64>,
+    pub liked: Option<u64>,
+    pub albums: Option<u64>,
+    pub shows: Option<u64>,
+    pub following: Option<u64>,
 }
 
 impl User {
@@ -433,6 +450,29 @@ impl Api {
 
     pub async fn me(&self) -> Result<User> {
         self.get("/me").await
+    }
+
+    /// `total` of a paged endpoint (artists for /me/following).
+    async fn total(&self, path: &str) -> Option<u64> {
+        let v: Value = self.get(path).await.ok()?;
+        v.get("artists").unwrap_or(&v).get("total")?.as_u64()
+    }
+
+    pub async fn library_counts(&self) -> LibraryCounts {
+        let (playlists, liked, albums, shows, following) = tokio::join!(
+            self.total("/me/playlists?limit=1"),
+            self.total("/me/tracks?limit=1"),
+            self.total("/me/albums?limit=1"),
+            self.total("/me/shows?limit=1"),
+            self.total("/me/following?type=artist&limit=1"),
+        );
+        LibraryCounts {
+            playlists,
+            liked,
+            albums,
+            shows,
+            following,
+        }
     }
 
     pub async fn top_artists(&self, range: TimeRange) -> Result<Vec<Artist>> {
