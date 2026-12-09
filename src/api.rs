@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const BASE: &str = "https://api.spotify.com/v1";
@@ -21,7 +22,14 @@ pub struct Api {
     /// When Spotify asks for a long pause (429 with a big Retry-After), no
     /// request is sent until this moment: retrying early only extends it.
     paused_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Long pauses in a row with no successful request in between. A 429
+    /// right after a pause means the quota itself is used up, so each one
+    /// doubles the wait instead of retrying every minute.
+    strikes: Arc<std::sync::atomic::AtomicU32>,
 }
+
+/// Longest pause irie imposes on itself, in seconds.
+const MAX_BACKOFF: u64 = 15 * 60;
 
 /// Waits up to this long in place; longer pauses fail fast instead.
 const MAX_INLINE_WAIT: u64 = 10;
@@ -300,6 +308,7 @@ impl Api {
             http,
             auth,
             paused_until: Default::default(),
+            strikes: Default::default(),
         }
     }
 
@@ -365,15 +374,35 @@ impl Api {
                         .and_then(|v| v.parse::<u64>().ok());
                     let wait = asked.unwrap_or(1);
                     if wait >= MAX_INLINE_WAIT {
-                        let until = std::time::Instant::now() + Duration::from_secs(wait);
-                        *self.paused_until.lock().unwrap() = Some(until);
-                        log::error!(
-                            "{what}: rate limited (429), Spotify asked to wait {wait}s; pausing all requests until then"
-                        );
-                        bail!(
-                            "Spotify asked irie to pause for {}; try again then",
-                            crate::api::fmt_ms(wait * 1000)
-                        );
+                        let now = std::time::Instant::now();
+                        let mut until = self.paused_until.lock().unwrap();
+                        // Requests already in flight when the pause started
+                        // also come back 429; count each pause only once.
+                        let already = until.is_some_and(|u| u > now);
+                        let strikes = if already {
+                            self.strikes.load(Ordering::Relaxed).max(1)
+                        } else {
+                            self.strikes.fetch_add(1, Ordering::Relaxed) + 1
+                        };
+                        let pause = (wait << (strikes - 1).min(6)).min(MAX_BACKOFF).max(wait);
+                        if !already {
+                            *until = Some(now + Duration::from_secs(pause));
+                            log::error!(
+                                "{what}: rate limited (429), Spotify asked to wait {wait}s; pausing all requests for {pause}s (strike {strikes})"
+                            );
+                        }
+                        let msg = if strikes > 1 {
+                            format!(
+                                "Your app's Spotify quota looks used up; irie is waiting {} before trying again",
+                                crate::api::fmt_ms(pause * 1000)
+                            )
+                        } else {
+                            format!(
+                                "Spotify asked irie to pause for {}; try again then",
+                                crate::api::fmt_ms(pause * 1000)
+                            )
+                        };
+                        bail!(msg);
                     }
                     log::warn!(
                         "{what}: rate limited (429), Spotify asked to wait {}, retrying in {wait}s (attempt {attempt}/4)",
@@ -391,6 +420,9 @@ impl Api {
                     continue;
                 }
                 _ => {}
+            }
+            if status.is_success() {
+                self.strikes.store(0, Ordering::Relaxed);
             }
             let bytes = resp.bytes().await?;
             if !status.is_success() {
@@ -836,6 +868,42 @@ mod tests {
         assert!(e2.to_string().contains("pause for"), "{e2}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(api.rate_limit_remaining().is_some());
+    }
+
+    #[tokio::test]
+    async fn repeated_429_after_a_pause_backs_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/me/player", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let e1 = api
+            .send(Method::GET, &url, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e1.contains("pause for 0:30"), "{e1}");
+        // The pause ends, and Spotify refuses again: the next pause doubles.
+        for (n, expect) in [(2, "1:00"), (3, "2:00"), (8, "15:00")] {
+            while api.strikes.load(Ordering::Relaxed) < n - 1 {
+                *api.paused_until.lock().unwrap() = None;
+                let _ = api.send(Method::GET, &url, None).await;
+            }
+            *api.paused_until.lock().unwrap() = None;
+            let e = api
+                .send(Method::GET, &url, None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("quota") && e.contains(expect), "strike {n}: {e}");
+        }
     }
 
     #[tokio::test]

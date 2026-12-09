@@ -218,6 +218,7 @@ pub struct App {
     autoconnect: bool,
     playback_loaded: bool,
     last_poll: Instant,
+    profile_loaded: bool,
     /// Why the web player's audio can't be visualized, if it can't.
     pub capture_problem: Option<String>,
     /// Show lyrics instead of the visualizer on Now Playing.
@@ -294,6 +295,7 @@ impl App {
             autoconnect,
             playback_loaded: false,
             last_poll: Instant::now(),
+            profile_loaded: false,
             capture_problem: None,
             show_lyrics: false,
             lyrics_failed: None,
@@ -332,12 +334,20 @@ impl App {
     pub fn startup(&mut self) {
         let api = self.api.clone();
         self.spawn(async move { Ok(Msg::Me(api.me().await?)) });
-        let api = self.api.clone();
-        self.spawn(async move { Ok(Msg::Counts(api.library_counts().await)) });
         self.load_playlists();
         self.refresh_playback();
+        // Profile extras and Jam load when their tabs are first opened, to
+        // keep startup to three requests.
+    }
+
+    fn load_profile_once(&mut self) {
+        if self.profile_loaded {
+            return;
+        }
+        self.profile_loaded = true;
+        let api = self.api.clone();
+        self.spawn(async move { Ok(Msg::Counts(api.library_counts().await)) });
         self.load_top();
-        self.refresh_jam();
     }
 
     /// Periodic poll: often while playing, rarely otherwise, never while
@@ -347,7 +357,10 @@ impl App {
             return;
         }
         let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
-        let every = if playing { 3 } else { 15 };
+        // A local player (web or librespot) pushes changes as they happen,
+        // so polling is only a safety net there.
+        let pushes = self.is_local() && (self.speaker.is_some() || self.engine.is_some());
+        let every = if playing && !pushes { 5 } else { 30 };
         if self.last_poll.elapsed() >= Duration::from_secs(every) {
             self.last_poll = Instant::now();
             self.refresh_playback();
@@ -1335,6 +1348,7 @@ impl App {
         match tab {
             Tab::Queue => self.load_queue(),
             Tab::Jam => self.refresh_jam(),
+            Tab::Profile => self.load_profile_once(),
             _ => {}
         }
     }
