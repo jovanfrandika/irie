@@ -8,8 +8,9 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        os: [ubuntu-latest, macos]
+    # macos: pushes and same-repo PRs use the self-hosted Mac; fork PRs fall back to hosted macos-latest.
+    runs-on: ${{ matrix.os != 'macos' && matrix.os || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","macOS","ARM64","personal-mac"]') || 'macos-latest') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install ALSA headers
