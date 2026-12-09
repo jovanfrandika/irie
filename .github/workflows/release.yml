@@ -14,8 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: [self-hosted, macOS, ARM64, personal-mac], target: aarch64-apple-darwin }
-          - { os: [self-hosted, macOS, ARM64, personal-mac], target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
@@ -81,15 +81,6 @@ jobs:
           fi
           rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8"
           security delete-keychain "$kc"
-      - name: Clean up signing material (macOS)
-        # The Mac runner is persistent: never leave keys or the temporary
-        # keychain behind, even if signing failed partway.
-        if: always() && runner.os == 'macOS'
-        run: |
-          if [ -e "$RUNNER_TEMP/signing.keychain-db" ]; then
-            security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
-          fi
-          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/irie-notarize.zip"
       - name: Package
         shell: bash
         run: |
