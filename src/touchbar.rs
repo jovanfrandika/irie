@@ -445,16 +445,33 @@ impl TouchBar {
             .get("playing")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let repeat = match s("repeat") {
-            "context" => "🔁",
-            "track" => "🔂",
-            _ => "↻",
+        // Plain text, no emoji: ↻ off, ↻ on an accent-colored button for
+        // repeat all, ↻1 for repeat one.
+        let (repeat, on) = match s("repeat") {
+            "context" => ("↻", true),
+            "track" => ("↻1", true),
+            _ => ("↻", false),
         };
-        for (b, title) in [
-            (&self.buttons[1], if playing { "⏸" } else { "▶" }),
-            (&self.buttons[4], repeat),
-        ] {
-            b.setTitle(&NSString::from_str(title));
+        self.buttons[1].setTitle(&NSString::from_str(if playing { "⏸" } else { "▶" }));
+        let rb = &self.buttons[4];
+        rb.setTitle(&NSString::from_str(repeat));
+        let accent = if th().halftone {
+            halftone_ink()
+        } else {
+            rgb(th().accent).unwrap_or((0.12, 0.84, 0.38))
+        };
+        // On a light (halftone) ink, dark text keeps the symbol readable.
+        let text = if lum(accent) > 0.6 {
+            (0.08, 0.08, 0.08)
+        } else {
+            (1.0, 1.0, 1.0)
+        };
+        if on {
+            rb.setBezelColor(Some(&ns(accent, 1.0)));
+            rb.setContentTintColor(Some(&ns(text, 1.0)));
+        } else {
+            rb.setBezelColor(None);
+            rb.setContentTintColor(None);
         }
         self.viz.setNeedsDisplay(true);
     }
