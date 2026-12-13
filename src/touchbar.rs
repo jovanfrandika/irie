@@ -27,8 +27,10 @@ use std::io::Write;
 
 const TRAY_ID: &str = "com.frandika.irie.touchbar";
 const BANDS: usize = 36;
-const VIZ_WIDTH: f64 = 420.0;
-const BUTTON_WIDTH: f64 = 40.0;
+// The system-modal bar has roughly 650-680 pt next to the Control Strip, and
+// items that don't fit are silently hidden, so keep the total well under that.
+const VIZ_WIDTH: f64 = 320.0;
+const BUTTON_WIDTH: f64 = 34.0;
 const WAVE_POINTS: usize = 140;
 
 /// Buttons, in order: (identifier suffix, initial title, action sent to irie).
@@ -341,6 +343,12 @@ impl TouchBar {
             let item =
                 NSCustomTouchBarItem::initWithIdentifier(NSCustomTouchBarItem::alloc(mtm), &ident);
             item.setView(view);
+            // If space ever runs short, hide a button before the visualizer.
+            item.setVisibilityPriority(if id.ends_with(".viz") {
+                objc2_app_kit::NSTouchBarItemPriorityHigh
+            } else {
+                0.0
+            });
             items.push(Retained::into_super(item));
             ids.push(ident);
         };
