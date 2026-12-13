@@ -40,14 +40,22 @@ fn js_for(line: &str) -> Option<String> {
     ))
 }
 
-pub fn run(url: &str) -> ! {
+pub fn run(url: &str, touch_bar: bool) -> ! {
+    #[cfg(not(target_os = "macos"))]
+    let _ = touch_bar;
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     #[cfg(target_os = "macos")]
     {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         // No Dock icon or menu bar, and never steal focus from the terminal.
-        event_loop.set_activation_policy(ActivationPolicy::Prohibited);
+        // The Touch Bar needs a (background) "accessory" app; otherwise
+        // stay fully invisible.
+        event_loop.set_activation_policy(if touch_bar {
+            ActivationPolicy::Accessory
+        } else {
+            ActivationPolicy::Prohibited
+        });
         event_loop.set_dock_visibility(false);
         event_loop.set_activate_ignoring_other_apps(false);
     }
@@ -81,10 +89,26 @@ pub fn run(url: &str) -> ! {
         .build(&window)
         .unwrap_or_else(|e| fail(&format!("could not create web view: {e}")));
 
-    // Capture our own audio output for the visualizer (raw mono f32 on stderr).
+    // Capture our own audio output for the visualizer (raw mono f32 on
+    // stderr), and also feed it to the Touch Bar's visualizer.
     #[cfg(target_os = "macos")]
-    std::thread::spawn(|| {
-        crate::capture::run(std::io::stderr(), |v| {
+    let tb_tap = crate::engine::Tap::realtime(48_000);
+    #[cfg(target_os = "macos")]
+    let mut touch = if touch_bar {
+        objc2::MainThreadMarker::new()
+            .and_then(|mtm| crate::touchbar::TouchBar::start(mtm, tb_tap.clone()))
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let tee = TeeTap {
+        inner: std::io::stderr(),
+        tap: tb_tap,
+        rest: Vec::new(),
+    };
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(move || {
+        crate::capture::run(tee, |v| {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{v}");
             let _ = out.flush();
@@ -106,17 +130,61 @@ pub fn run(url: &str) -> ! {
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        #[cfg(target_os = "macos")]
+        if let Some(t) = touch.as_mut() {
+            // Redraw the Touch Bar visualizer at ~30 fps.
+            if let Event::NewEvents(tao::event::StartCause::ResumeTimeReached { .. })
+            | Event::NewEvents(tao::event::StartCause::Init) = event
+            {
+                t.tick();
+            }
+            *control_flow = ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(33),
+            );
+        }
         match event {
             Event::UserEvent(Ev::Js(js)) => {
                 let _ = webview.evaluate_script(&js);
             }
             Event::UserEvent(Ev::Quit) => {
+                #[cfg(target_os = "macos")]
+                drop(touch.take());
                 let _ = webview.evaluate_script("window.irie && window.irie.cmd('disconnect')");
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
     })
+}
+
+/// Passes captured audio through to `inner` (irie's TUI reads it from the
+/// helper's stderr) while also feeding the Touch Bar visualizer.
+#[cfg(target_os = "macos")]
+struct TeeTap<W> {
+    inner: W,
+    tap: crate::engine::Tap,
+    rest: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+impl<W: Write> Write for TeeTap<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.rest.extend_from_slice(buf);
+        let whole = self.rest.len() / 4 * 4;
+        if whole > 0 {
+            let mono: Vec<f32> = self.rest[..whole]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            self.rest.drain(..whole);
+            self.tap.push_mono(mono);
+        }
+        self.inner.write_all(buf)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn fail(msg: &str) -> ! {

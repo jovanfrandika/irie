@@ -37,6 +37,8 @@ pub struct Config {
     pub backend: Backend,
     /// Page that hosts the web player.
     pub player_url: String,
+    /// Show synth keys and a visualizer on the MacBook Touch Bar (macOS).
+    pub touch_bar: bool,
     /// Color theme: "dark", "light", "halftone-dark" or "halftone-light".
     pub theme: crate::theme::ThemeName,
 }
@@ -75,6 +77,7 @@ impl Default for Config {
             backend: Backend::Auto,
             player_url: "https://irie.frandika.com/player".into(),
             theme: crate::theme::ThemeName::Dark,
+            touch_bar: true,
         }
     }
 }

@@ -44,6 +44,8 @@ tao = "=0.37.3"
 # Audio capture for the visualizer (Core Audio process taps, macOS 14.2+).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSTouchBar", "NSTouchBarItem", "NSCustomTouchBarItem", "NSButton", "NSControl", "NSView", "NSResponder", "NSTextField", "NSColor", "NSBezierPath", "NSLayoutAnchor", "NSLayoutConstraint"] }
+rodio = { version = "0.21", default-features = false, features = ["playback"] }
 objc2-core-audio = "0.3.2"
 objc2-core-audio-types = "0.3.2"
 objc2-foundation = "0.3.2"

@@ -10,6 +10,8 @@ mod jam;
 mod lyrics;
 mod oauth;
 mod theme;
+#[cfg(target_os = "macos")]
+mod touchbar;
 mod ui;
 mod visualizer;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -99,6 +101,7 @@ fn main() {
             args.get(2)
                 .map(String::as_str)
                 .unwrap_or("https://irie.frandika.com/player"),
+            !args.iter().any(|a| a == "--no-touch-bar"),
         );
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -345,6 +348,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
             match webplayer::WebSpeaker::spawn(
                 &cfg.player_url,
                 &cfg.device_name,
+                cfg.touch_bar,
                 api.auth().clone(),
                 tx.clone(),
             )

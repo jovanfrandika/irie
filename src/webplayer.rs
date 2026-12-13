@@ -35,14 +35,18 @@ impl WebSpeaker {
     pub async fn spawn(
         url: &str,
         name: &str,
+        touch_bar: bool,
         auth: Arc<Auth>,
         tx: UnboundedSender<Msg>,
     ) -> Result<Arc<Self>> {
         let exe = std::env::current_exe().context("could not find the irie executable")?;
         let mut full = url::Url::parse(url).context("invalid player_url")?;
         full.query_pairs_mut().append_pair("name", name);
-        let mut proc = HostProc::spawn(&exe, &["player-host", full.as_str()])
-            .context("could not start the web player")?;
+        let mut args = vec!["player-host", full.as_str()];
+        if !touch_bar {
+            args.push("--no-touch-bar");
+        }
+        let mut proc = HostProc::spawn(&exe, &args).context("could not start the web player")?;
         let stdout = proc.stdout.take().context("no stdout")?;
         let stdin = proc.stdin.take().context("no stdin")?;
         let mut stderr = proc.stderr.take().context("no stderr")?;
