@@ -3,13 +3,10 @@
 use crate::api::{
     Album, Api, Artist, Device, PlaybackState, Playlist, Queue, TimeRange, Track, User,
 };
-use crate::engine::Engine;
-use crate::jam::{self, Jam, JamSession};
 use crate::visualizer::{self, Analyzer, FFT_SIZE};
 use crate::webplayer::{SpeakerEvent, WebSpeaker};
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use librespot_playback::player::PlayerEvent;
 use ratatui::widgets::TableState;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,17 +19,15 @@ pub enum Tab {
     Search,
     Queue,
     Profile,
-    Jam,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 5] = [
         Tab::Now,
         Tab::Library,
         Tab::Search,
         Tab::Queue,
         Tab::Profile,
-        Tab::Jam,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -41,7 +36,6 @@ impl Tab {
             Tab::Search => "Search",
             Tab::Queue => "Queue",
             Tab::Profile => "Profile",
-            Tab::Jam => "Jam",
         }
     }
     fn index(self) -> usize {
@@ -146,8 +140,6 @@ pub enum Msg {
         recent: Vec<Track>,
     },
     Devices(Vec<Device>),
-    Jam(Option<JamSession>),
-    Player(PlayerEvent),
     RefreshSoon,
     Queued,
     Lyrics {
@@ -156,21 +148,12 @@ pub enum Msg {
     },
     Info(String),
     Error(String),
-    EngineDown(String),
     Speaker(SpeakerEvent),
-    JamReady(Arc<Jam>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Prompt {
-    JamLink,
 }
 
 pub struct App {
     pub api: Api,
-    pub engine: Option<Arc<Engine>>,
     pub speaker: Option<Arc<WebSpeaker>>,
-    pub jam_client: Option<Arc<Jam>>,
     pub device_id: Option<String>,
     pub device_name: String,
     tx: UnboundedSender<Msg>,
@@ -202,10 +185,6 @@ pub struct App {
 
     pub queue: Option<Queue>,
     pub queue_state: TableState,
-
-    pub jam: Option<JamSession>,
-    pub jam_busy: bool,
-    pub prompt: Option<(Prompt, String)>,
 
     pub devices: Option<(Vec<Device>, TableState)>,
 
@@ -241,22 +220,15 @@ fn sel(state: &mut TableState, len: usize, delta: isize) {
 impl App {
     pub fn new(
         api: Api,
-        engine: Option<Arc<Engine>>,
         speaker: Option<Arc<WebSpeaker>>,
         device_name: String,
         autoconnect: bool,
         tx: UnboundedSender<Msg>,
     ) -> Self {
-        let device_id = engine.as_ref().map(|e| e.device_id.clone());
-        let jam_client = engine
-            .as_ref()
-            .map(|e| Arc::new(Jam::new(e.session.clone())));
         Self {
             api,
-            engine,
             speaker,
-            jam_client,
-            device_id,
+            device_id: None,
             device_name,
             tx,
             running: true,
@@ -282,9 +254,6 @@ impl App {
             searching: false,
             queue: None,
             queue_state: TableState::default(),
-            jam: None,
-            jam_busy: false,
-            prompt: None,
             devices: None,
             status: None,
             analyzer: Analyzer::default(),
@@ -336,7 +305,7 @@ impl App {
         self.spawn(async move { Ok(Msg::Me(api.me().await?)) });
         self.load_playlists();
         self.refresh_playback();
-        // Profile extras and Jam load when their tabs are first opened, to
+        // Profile extras load when the Profile tab is first opened, to
         // keep startup to three requests.
     }
 
@@ -359,7 +328,7 @@ impl App {
         let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
         // A local player (web or librespot) pushes changes as they happen,
         // so polling is only a safety net there.
-        let pushes = self.is_local() && (self.speaker.is_some() || self.engine.is_some());
+        let pushes = self.is_local() && self.speaker.is_some();
         let every = if playing && !pushes { 5 } else { 30 };
         if self.last_poll.elapsed() >= Duration::from_secs(every) {
             self.last_poll = Instant::now();
@@ -434,12 +403,6 @@ impl App {
         self.spawn(async move { Ok(Msg::Queue(api.queue().await?)) });
     }
 
-    fn refresh_jam(&self) {
-        if let Some(j) = self.jam_client.clone() {
-            self.spawn(async move { Ok(Msg::Jam(j.current().await?)) });
-        }
-    }
-
     fn info(&mut self, s: impl Into<String>) {
         let s = s.into();
         log::debug!("status: {s}");
@@ -493,11 +456,6 @@ impl App {
     }
 
     pub fn volume_pct(&self) -> Option<u8> {
-        if self.is_local()
-            && let Some(e) = &self.engine
-        {
-            return Some(e.volume_pct());
-        }
         self.playback
             .as_ref()?
             .device
@@ -513,12 +471,6 @@ impl App {
             pb.progress_ms = Some(progress);
             pb.is_playing = !playing;
             self.playback_at = Instant::now();
-        }
-        if self.is_local()
-            && let Some(e) = &self.engine
-        {
-            let _ = e.spirc.play_pause();
-            return;
         }
         if self.speaker_cmd("toggle", serde_json::Value::Null) {
             return;
@@ -538,16 +490,6 @@ impl App {
     }
 
     fn skip(&mut self, forward: bool) {
-        if self.is_local()
-            && let Some(e) = &self.engine
-        {
-            let _ = if forward {
-                e.spirc.next()
-            } else {
-                e.spirc.prev()
-            };
-            return;
-        }
         if self.speaker_cmd(
             if forward { "next" } else { "prev" },
             serde_json::Value::Null,
@@ -567,12 +509,6 @@ impl App {
         let dur = pb.item.as_ref().map(|t| t.duration_ms).unwrap_or(0);
         let pos = (self.progress_ms() as i64 + delta_ms).clamp(0, dur as i64) as u64;
         self.pending_seek = Some((pos, Instant::now()));
-        if self.is_local()
-            && let Some(e) = &self.engine
-        {
-            let _ = e.spirc.set_position_ms(pos as u32);
-            return;
-        }
         if self.speaker_cmd("seek", serde_json::json!(pos)) {
             return;
         }
@@ -583,12 +519,6 @@ impl App {
     fn change_volume(&mut self, delta: i16) {
         let cur = self.volume_pct().unwrap_or(50) as i16;
         let v = (cur + delta).clamp(0, 100) as u8;
-        if self.is_local()
-            && let Some(e) = &self.engine
-        {
-            e.set_volume_pct(v);
-            return;
-        }
         if let Some(d) = self.playback.as_mut().and_then(|p| p.device.as_mut()) {
             d.volume_percent = Some(v as u32);
         }
@@ -601,12 +531,6 @@ impl App {
         pb.shuffle_state = !pb.shuffle_state;
         let on = pb.shuffle_state;
         self.info(if on { "Shuffle on" } else { "Shuffle off" });
-        if self.is_local()
-            && let Some(e) = &self.engine
-        {
-            let _ = e.spirc.shuffle(on);
-            return;
-        }
         let api = self.api.clone();
         self.command("shuffle", async move { api.shuffle(on).await });
     }
@@ -620,13 +544,6 @@ impl App {
         };
         pb.repeat_state = next.to_string();
         self.info(format!("Repeat: {next}"));
-        if self.is_local()
-            && let Some(e) = &self.engine
-        {
-            let _ = e.spirc.repeat(next != "off");
-            let _ = e.spirc.repeat_track(next == "track");
-            return;
-        }
         let api = self.api.clone();
         self.command("repeat", async move { api.repeat(next).await });
     }
@@ -999,37 +916,6 @@ impl App {
         });
     }
 
-    // ---------- jam ----------
-
-    fn jam_start(&mut self) {
-        let Some(j) = self.jam_client.clone() else {
-            return self.error("Still connecting to Spotify for Jam, try again in a moment");
-        };
-        self.jam_busy = true;
-        // Hosting a Jam needs something playing; make sure it's on irie.
-        let dev = self.target_device();
-        self.spawn(async move { Ok(Msg::Jam(Some(j.start(dev.as_deref()).await?))) });
-    }
-
-    fn jam_join(&mut self, link: String) {
-        let Some(j) = self.jam_client.clone() else {
-            return self.error("Still connecting to Spotify for Jam, try again in a moment");
-        };
-        self.jam_busy = true;
-        self.spawn(async move { Ok(Msg::Jam(Some(j.join(&link).await?))) });
-    }
-
-    fn jam_leave(&mut self) {
-        let (Some(j), Some(s)) = (self.jam_client.clone(), self.jam.clone()) else {
-            return;
-        };
-        self.jam_busy = true;
-        self.spawn(async move {
-            j.leave(&s).await?;
-            Ok(Msg::Jam(None))
-        });
-    }
-
     /// Once we know both the playback state and our device ID, take over
     /// playback if nothing else is playing.
     fn maybe_autoconnect(&mut self) {
@@ -1077,7 +963,7 @@ impl App {
     /// Returns a reason when the web player plays locally but its audio
     /// can't be captured for the visualizer.
     pub fn visualizer_unavailable(&self) -> Option<&str> {
-        if self.engine.is_some() || !self.is_local() {
+        if !self.is_local() {
             return None;
         }
         self.speaker.as_ref()?;
@@ -1162,28 +1048,6 @@ impl App {
                     self.devices = Some((ds, st));
                 }
             }
-            Msg::Jam(s) => {
-                self.jam_busy = false;
-                if s.is_some() && self.jam.is_none() {
-                    self.info("Jam is live, press y to copy the invite link");
-                }
-                self.jam = s;
-            }
-            Msg::Player(ev) => match ev {
-                PlayerEvent::Playing { .. }
-                | PlayerEvent::Paused { .. }
-                | PlayerEvent::TrackChanged { .. }
-                | PlayerEvent::Seeked { .. }
-                | PlayerEvent::Stopped { .. }
-                | PlayerEvent::VolumeChanged { .. } => {
-                    let tx = self.tx.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(400)).await;
-                        let _ = tx.send(Msg::RefreshSoon);
-                    });
-                }
-                _ => {}
-            },
             Msg::RefreshSoon => {
                 self.refresh_playback();
                 if self.tab == Tab::Queue {
@@ -1193,7 +1057,6 @@ impl App {
             Msg::Queued => {}
             Msg::Info(s) => self.info(s),
             Msg::Error(s) => {
-                self.jam_busy = false;
                 self.searching = false;
                 for p in self.pages.values_mut().flatten() {
                     p.loading = false;
@@ -1228,25 +1091,11 @@ impl App {
                     self.error("The web player stopped; restart irie to play here");
                 }
             },
-            Msg::JamReady(j) => {
-                self.jam_client = Some(j);
-                if self.tab == Tab::Jam {
-                    self.refresh_jam();
-                }
-            }
-            Msg::EngineDown(s) => {
-                self.engine_error = Some(s.clone());
-                self.error(s);
-            }
         }
     }
 
     pub fn on_tick(&mut self, bands: usize) {
-        let tap = match (&self.engine, &self.speaker) {
-            (Some(e), _) => Some(e.tap.clone()),
-            (None, Some(sp)) => Some(sp.tap.clone()),
-            _ => None,
-        };
+        let tap = self.speaker.as_ref().map(|sp| sp.tap.clone());
         let has_audio = match tap {
             Some(t) => {
                 self.analyzer.sample_rate = t.rate();
@@ -1281,9 +1130,6 @@ impl App {
             self.running = false;
             return;
         }
-        if self.prompt.is_some() {
-            return self.on_prompt_key(key);
-        }
         if self.search_editing {
             return self.on_search_key(key);
         }
@@ -1307,7 +1153,7 @@ impl App {
             KeyCode::BackTab => {
                 self.set_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()])
             }
-            KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='5') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char(' ') => self.toggle_play(),
             KeyCode::Char('n') => self.skip(true),
             KeyCode::Char('p') => self.skip(false),
@@ -1347,7 +1193,6 @@ impl App {
         self.tab = tab;
         match tab {
             Tab::Queue => self.load_queue(),
-            Tab::Jam => self.refresh_jam(),
             Tab::Profile => self.load_profile_once(),
             _ => {}
         }
@@ -1532,40 +1377,6 @@ impl App {
                     _ => false,
                 }
             }
-            Tab::Jam => {
-                if self.jam_busy {
-                    return false;
-                }
-                match code {
-                    KeyCode::Char('c') if self.jam.is_none() => {
-                        self.jam_start();
-                        true
-                    }
-                    KeyCode::Char('i') if self.jam.is_none() => {
-                        self.prompt = Some((Prompt::JamLink, String::new()));
-                        true
-                    }
-                    KeyCode::Char('e') if self.jam.is_some() => {
-                        self.jam_leave();
-                        true
-                    }
-                    KeyCode::Char('y') => {
-                        if let Some(link) = self.jam.as_ref().map(|j| j.link()) {
-                            if jam::copy_to_clipboard(&link) {
-                                self.info("Invite link copied");
-                            } else {
-                                self.info(link);
-                            }
-                        }
-                        true
-                    }
-                    KeyCode::Char('R') => {
-                        self.refresh_jam();
-                        true
-                    }
-                    _ => false,
-                }
-            }
         }
     }
 
@@ -1583,29 +1394,6 @@ impl App {
                 self.search_input.clear()
             }
             KeyCode::Char(c) => self.search_input.push(c),
-            _ => {}
-        }
-    }
-
-    fn on_prompt_key(&mut self, key: KeyEvent) {
-        let Some((kind, buf)) = &mut self.prompt else {
-            return;
-        };
-        match key.code {
-            KeyCode::Esc => self.prompt = None,
-            KeyCode::Enter => {
-                let (kind, text) = (*kind, buf.trim().to_string());
-                self.prompt = None;
-                if !text.is_empty() {
-                    match kind {
-                        Prompt::JamLink => self.jam_join(text),
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                buf.pop();
-            }
-            KeyCode::Char(c) => buf.push(c),
             _ => {}
         }
     }

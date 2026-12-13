@@ -1,6 +1,6 @@
-//! Real-time spectrum analysis of the PCM captured by [`crate::engine::Tap`].
+//! Real-time spectrum analysis of the PCM captured by [`crate::tap::Tap`].
 
-use crate::engine::SAMPLE_RATE;
+use crate::tap::SAMPLE_RATE;
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::sync::Arc;
 

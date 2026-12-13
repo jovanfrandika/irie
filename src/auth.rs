@@ -1,7 +1,6 @@
 //! OAuth login and token refresh. The same token drives both the librespot
 //! session (audio) and the Spotify Web API (library, search, queue...).
 
-use crate::config::DEFAULT_CLIENT_ID;
 use crate::config::{Config, Paths};
 use crate::oauth;
 use anyhow::{Context, Result, bail};
@@ -37,12 +36,8 @@ pub struct StoredToken {
     /// Unix timestamp (seconds) when the access token expires.
     pub expires_at: u64,
     /// Client ID that issued the token (refreshes must use the same one).
-    #[serde(default = "default_client_id")]
+    #[serde(default)]
     pub client_id: String,
-}
-
-fn default_client_id() -> String {
-    DEFAULT_CLIENT_ID.to_string()
 }
 
 fn now() -> u64 {
@@ -77,7 +72,26 @@ impl StoredToken {
 }
 
 /// Run the interactive browser login and persist the token.
+/// irie needs the user's own Spotify developer app.
+pub fn require_client_id(cfg: &Config, paths: &Paths) -> Result<()> {
+    if cfg.client_id.trim().is_empty() {
+        anyhow::bail!(
+            "irie needs your own Spotify app's client ID.\n\n\
+             1. Create an app at https://developer.spotify.com/dashboard\n   \
+                (tick Web API and Web Playback SDK; redirect URI https://irie.frandika.com/callback)\n\
+             2. Put this in {}:\n\n   \
+                client_id = \"<your client ID>\"\n   \
+                redirect_uri = \"https://irie.frandika.com/callback\"\n\n\
+             3. Run `irie login`.\n\nDetails: {}",
+            paths.config_file().display(),
+            crate::config::SETUP_URL
+        );
+    }
+    Ok(())
+}
+
 pub async fn login(cfg: &Config, paths: &Paths) -> Result<StoredToken> {
+    require_client_id(cfg, paths)?;
     println!("Logging in to Spotify…");
     let token = oauth::Login {
         client_id: &cfg.client_id,
@@ -105,46 +119,15 @@ fn save(path: &PathBuf, t: &StoredToken) -> Result<()> {
     Ok(())
 }
 
-/// One-time login with Spotify's own client ID, used only to set up the audio
-/// session when the Web API runs on a custom client ID. librespot caches the
-/// resulting credentials, so this is needed once per machine.
-pub async fn streaming_login(cfg: &Config) -> Result<String> {
-    eprintln!(
-        "Your own client ID handles the Web API. Audio streaming needs a one-time\n\
-         login with Spotify's player client."
-    );
-    // Spotify's own client only accepts loopback redirects.
-    let token = oauth::Login {
-        client_id: DEFAULT_CLIENT_ID,
-        redirect_uri: &format!("http://127.0.0.1:{}/login", cfg.oauth_port),
-        scopes: &[
-            "streaming",
-            "user-read-private",
-            "user-read-playback-state",
-            "user-modify-playback-state",
-        ],
-        port: cfg.oauth_port,
-        success_message: "irie can now stream audio. You can close this tab.",
-    }
-    .run()
-    .await
-    .context("streaming login failed")?;
-    Ok(token.access_token)
-}
-
 pub fn load(paths: &Paths) -> Option<StoredToken> {
     let raw = std::fs::read(paths.token_file()).ok()?;
     serde_json::from_slice(&raw).ok()
 }
 
 pub fn logout(paths: &Paths) -> Result<()> {
-    for p in [
-        paths.token_file(),
-        paths.cache_dir.join("session").join("credentials.json"),
-    ] {
-        if p.exists() {
-            std::fs::remove_file(p)?;
-        }
+    let p = paths.token_file();
+    if p.exists() {
+        std::fs::remove_file(p)?;
     }
     Ok(())
 }
@@ -158,6 +141,7 @@ pub struct Auth {
 impl Auth {
     /// Load a saved token, or run the browser login if there is none.
     pub async fn init(cfg: &Config, paths: &Paths) -> Result<Self> {
+        require_client_id(cfg, paths)?;
         let token = match load(paths) {
             // A token is tied to the client ID that issued it.
             Some(t) if t.client_id == cfg.client_id => t,
@@ -225,7 +209,7 @@ impl Auth {
                 access_token: "x".into(),
                 refresh_token: "y".into(),
                 expires_at: u64::MAX,
-                client_id: DEFAULT_CLIENT_ID.into(),
+                client_id: "test".into(),
             }),
         }
     }

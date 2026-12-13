@@ -7,9 +7,11 @@ sha() { awk '{print $1}' "$dir/irie-$tag-$1.tar.gz.sha256"; }
 base="https://github.com/jovanfrandika/irie/releases/download/$tag"
 cat <<RUBY
 class Irie < Formula
-  desc "Spotify client for the terminal: play, visualize, browse, queue and Jam"
+  desc "Spotify client for the terminal: play, visualize, browse, queue and lyrics"
   homepage "https://github.com/jovanfrandika/irie"
   license "MIT"
+
+  depends_on :macos
 
   on_macos do
     on_arm do
@@ -19,17 +21,6 @@ class Irie < Formula
     on_intel do
       url "$base/irie-$tag-x86_64-apple-darwin.tar.gz"
       sha256 "$(sha x86_64-apple-darwin)"
-    end
-  end
-
-  on_linux do
-    on_arm do
-      url "$base/irie-$tag-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "$(sha aarch64-unknown-linux-gnu)"
-    end
-    on_intel do
-      url "$base/irie-$tag-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "$(sha x86_64-unknown-linux-gnu)"
     end
   end
 

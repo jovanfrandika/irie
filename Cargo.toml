@@ -6,14 +6,10 @@ description = "A Spotify client for the terminal: play music, visualize audio, b
 license = "MIT"
 repository = "https://github.com/jovanfrandika/irie"
 readme = "README.md"
-keywords = ["spotify", "tui", "music", "cli", "librespot"]
+keywords = ["spotify", "tui", "music", "cli", "touchbar"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
 [dependencies]
-librespot-core = "0.8.0"
-librespot-playback = { version = "0.8.0", default-features = false, features = ["rodio-backend"] }
-librespot-connect = "0.8.0"
-librespot-metadata = "0.8.0"
 ratatui = "0.30.2"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 tokio = { version = "1.54.1", features = ["full"] }
@@ -28,8 +24,6 @@ futures = "0.3"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 toml = "0.8"
-http = "1.3"
-sha1 = "0.10"
 url = "2"
 base64 = "0.22"
 sha2 = "0.10"
@@ -54,9 +48,6 @@ objc2-core-foundation = "0.3.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# librespot-core's build script breaks with vergen 9.1; keep it on 9.0.x.
-[build-dependencies]
-vergen = "=9.0.6"
 
 [profile.release]
 lto = "thin"

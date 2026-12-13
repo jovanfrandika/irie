@@ -1,7 +1,7 @@
 //! Rendering.
 
 use crate::api::{Track, fmt_ms};
-use crate::app::{App, Item, Page, PageKind, Prompt, Tab};
+use crate::app::{App, Item, Page, PageKind, Tab};
 use crate::theme::{halftone_cell, th};
 use crate::visualizer::Mode;
 use ratatui::{
@@ -84,7 +84,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let cur = current_uri(app);
     let tab = app.tab;
     if tab != Tab::Library
-        && tab != Tab::Jam
         && let Some(page) = app.pages.get_mut(&tab).and_then(|v| v.last_mut())
     {
         draw_page(f, page, cur.as_deref(), body);
@@ -99,7 +98,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Search => draw_search(f, app, body),
         Tab::Queue => draw_queue(f, app, body),
         Tab::Profile => draw_profile(f, app, body),
-        Tab::Jam => draw_jam(f, app, body),
     }
     draw_player(f, app, player);
     draw_footer(f, app, footer);
@@ -138,24 +136,6 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
         f.render_stateful_widget(t, area, st);
     }
 
-    if let Some((kind, buf)) = &app.prompt {
-        let area = popup(f.area(), 70, 5);
-        f.render_widget(Clear, area);
-        let title = match kind {
-            Prompt::JamLink => "Join a Jam · paste the invite link",
-        };
-        let p = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw(" "),
-                Span::raw(buf.as_str()),
-                Span::styled("▏", Style::new().fg(th().accent)),
-            ]),
-        ])
-        .block(block(title));
-        f.render_widget(p, area);
-    }
-
     if app.help {
         draw_help(f);
     }
@@ -192,7 +172,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     );
     let device = app.playback.as_ref().and_then(|p| p.device.as_ref());
     let (txt, color) = match (device, &app.engine_error) {
-        (_, Some(_)) => ("audio engine offline".to_string(), th().red),
+        (_, Some(_)) => ("web player offline".to_string(), th().red),
         (Some(d), _) if app.is_local() => (format!("♪ {}", d.name), th().accent),
         (Some(d), _) => (format!("⇢ {}", d.name), th().gold),
         (None, _) if app.device_id.is_some() => (format!("♪ {} ready", app.device_name), th().dim),
@@ -201,13 +181,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
         (None, _) => ("no active device".to_string(), th().dim),
     };
-    let jam = if app.jam.is_some() { "◉ jam  " } else { "" };
     f.render_widget(
-        Line::from(vec![
-            Span::styled(jam, Style::new().fg(th().red).bold()),
-            Span::styled(txt, Style::new().fg(color)),
-        ])
-        .alignment(Alignment::Right),
+        Line::from(vec![Span::styled(txt, Style::new().fg(color))]).alignment(Alignment::Right),
         dev,
     );
 }
@@ -972,99 +947,6 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(rt, recent);
 }
 
-fn draw_jam(f: &mut Frame, app: &mut App, area: Rect) {
-    let b = block("Jam · experimental");
-    let inner = b.inner(area);
-    f.render_widget(b, area);
-
-    let key = |k: &str, d: &str| {
-        Line::from(vec![
-            Span::styled(format!("{k:>3}  "), Style::new().fg(th().accent).bold()),
-            Span::styled(d.to_string(), Style::new().fg(th().fg)),
-        ])
-    };
-    let mut lines = vec![Line::from("")];
-    if app.jam_client.is_none() {
-        lines.push(Line::from(Span::styled(
-            "Connecting to Spotify…",
-            Style::new().fg(th().dim),
-        )));
-    } else if app.jam_busy {
-        lines.push(Line::from(Span::styled(
-            "Talking to Spotify…",
-            Style::new().fg(th().dim),
-        )));
-    } else if let Some(j) = &app.jam {
-        lines.push(Line::from(vec![
-            Span::styled("◉ ", Style::new().fg(th().red)),
-            Span::styled(
-                if j.is_host {
-                    "You're hosting a Jam"
-                } else {
-                    "You're in a Jam"
-                },
-                Style::new().fg(th().strong).bold(),
-            ),
-        ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("invite  ", Style::new().fg(th().dim)),
-            Span::styled(j.link(), Style::new().fg(th().gold).underlined()),
-        ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("listening ({})", j.members.len()),
-            Style::new().fg(th().dim),
-        )));
-        for m in &j.members {
-            let mut s = vec![
-                Span::raw("  • "),
-                Span::styled(m.name.clone(), Style::new().fg(th().fg)),
-            ];
-            if m.is_host {
-                s.push(Span::styled("  host", Style::new().fg(th().gold)));
-            }
-            lines.push(Line::from(s));
-        }
-        lines.push(Line::from(""));
-        lines.push(key("y", "copy invite link"));
-        lines.push(key(
-            "e",
-            if j.is_host {
-                "end the Jam for everyone"
-            } else {
-                "leave the Jam"
-            },
-        ));
-        lines.push(key("R", "refresh members"));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Friends can add to the queue from their own Spotify app; it shows up in Queue (4).",
-            Style::new().fg(th().dim),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            "Listen together in real time.",
-            Style::new().fg(th().strong).bold(),
-        )));
-        lines.push(Line::from(Span::styled(
-            "Start a Jam from what's playing and share the link, or join a friend's.",
-            Style::new().fg(th().dim),
-        )));
-        lines.push(Line::from(""));
-        lines.push(key("c", "start a Jam"));
-        lines.push(key("i", "join with an invite link"));
-        lines.push(key("R", "check for an active Jam"));
-    }
-    f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        inner.inner(ratatui::layout::Margin {
-            horizontal: 2,
-            vertical: 0,
-        }),
-    );
-}
-
 fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     let b = Block::default()
         .style(Style::new().bg(th().bg).fg(th().fg))
@@ -1219,12 +1101,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ],
         Tab::Queue => &[("enter", "skip to"), ("R", "refresh")],
         Tab::Profile => &[("enter", "play"), ("a", "queue"), ("t", "time range")],
-        Tab::Jam => &[
-            ("c", "start"),
-            ("i", "join"),
-            ("y", "copy link"),
-            ("e", "end/leave"),
-        ],
     };
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in hints.iter().chain(&[("?", "help"), ("q", "quit")]) {
@@ -1237,7 +1113,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 fn draw_help(f: &mut Frame) {
     let rows = [
         ("Global", ""),
-        ("1-6 / tab", "switch view"),
+        ("1-5 / tab", "switch view"),
         ("space", "play / pause"),
         ("n / p", "next / previous track"),
         ("← → , .", "seek 10s"),
@@ -1284,7 +1160,6 @@ mod tests {
     use super::*;
     use crate::api::{Api, Device, PlaybackState, Track};
     use crate::app::Msg;
-    use crate::jam::{JamSession, Member};
     use ratatui::{Terminal, backend::TestBackend};
     use std::sync::Arc;
 
@@ -1292,7 +1167,7 @@ mod tests {
     async fn renders_every_view_at_several_sizes() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
-        let mut app = App::new(api, None, None, "irie".into(), false, tx);
+        let mut app = App::new(api, None, "irie".into(), false, tx);
         let track = Track {
             name: "Three Little Birds".into(),
             uri: "spotify:track:1".into(),
@@ -1338,16 +1213,7 @@ mod tests {
                     term.draw(|f| draw(f, &mut app)).unwrap();
                 }
             }
-            app.jam = Some(JamSession {
-                session_id: "s".into(),
-                join_token: "t".into(),
-                is_host: true,
-                members: vec![Member {
-                    name: "me".into(),
-                    is_host: true,
-                }],
-            });
-            app.tab = Tab::Jam;
+            app.tab = Tab::Now;
             app.help = true;
             app.devices = Some((
                 vec![Device {
@@ -1359,7 +1225,6 @@ mod tests {
             term.draw(|f| draw(f, &mut app)).unwrap();
             app.help = false;
             app.devices = None;
-            app.jam = None;
         }
         // Pages: artist (tracks + albums), album and playlist, on several tabs.
         use crate::api::{Album, Named};

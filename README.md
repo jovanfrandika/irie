@@ -1,12 +1,13 @@
 # irie
 
-A Spotify client for your terminal. irie plays music itself as a Spotify
-Connect device and draws a live spectrum of the audio as it plays. You can
-browse your playlists, search, manage the queue, check your profile and stats,
-and start or join a Spotify Jam without leaving the terminal.
+A Spotify client for your terminal. irie plays music itself, using Spotify's
+official Web Playback SDK, and draws a live spectrum of the audio as it plays.
+You can browse your playlists, artists and albums, search, manage the queue,
+read time-synced lyrics and check your profile and stats without leaving the
+terminal.
 
 ```
- irie    1 Now Playing │ 2 Library │ 3 Search │ 4 Queue │ 5 Profile │ 6 Jam          ♪ irie
+ irie    1 Now Playing │ 2 Library │ 3 Search │ 4 Queue │ 5 Profile                ♪ irie
 ╭ Now Playing · spectrum ───────────────────────────────────────────────────────────────╮
 │                                  Three Little Birds                                   │
 │                                Bob Marley & The Wailers                               │
@@ -23,15 +24,12 @@ and start or join a Spotify Jam without leaving the terminal.
 ## Features
 
 - **Listen**: irie plays audio itself and shows up as a device in every Spotify
-  app, so your phone can control it too. On macOS and Windows it uses Spotify's
-  official Web Playback SDK in an invisible system web view (no Spotify app, no
-  Chrome, about 170 MB in total). On Linux it uses
-  [librespot](https://github.com/librespot-org/librespot). You can also move
-  playback to any other device (`d`).
-- **Visualize**: a real FFT of the PCM that's playing, in three styles (spectrum
-  bars, mirrored bars, oscilloscope), adjusted for the audio output delay so it
-  stays in sync with what you hear. With the web player on macOS 14.2+, irie
-  listens to its own player's output, after asking once for permission.
+  app, so your phone can control it too. It runs Spotify's official Web
+  Playback SDK in an invisible system web view (no Spotify app, no Chrome,
+  about 170 MB in total). You can also move playback to any other device (`d`).
+- **Visualize**: a real FFT of the audio that's playing, in three styles
+  (spectrum bars, mirrored bars, oscilloscope). On macOS 14.2+ irie listens to
+  its own player's output, after asking once for permission.
 - **Lyrics**: press `L` for time-synced lyrics that follow the song, from
   [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
   track's title, artist, album and length are sent to look them up.
@@ -46,39 +44,35 @@ and start or join a Spotify Jam without leaving the terminal.
   playlist as a page, jump from any track to its artist (`A`) or album (`B`),
   and go back with `esc`.
 - **Queue**: see what's up next and add tracks from anywhere with `a`.
-- **Profile**: your account, top artists and top tracks (4 weeks / 6 months /
-  all time) and recently played.
-- **Jam** *(experimental)*: start a Jam and share the invite link, join a
-  friend's Jam from a link, see who's listening, and leave or end it.
+- **Profile**: your account, library counts, top artists and top tracks
+  (4 weeks / 6 months / all time) and recently played.
+- **Themes**: dark, light and two monochrome "halftone" looks (`T`).
 - **CLI**: one-off commands for scripts and status bars (see below).
+
+irie only uses Spotify's public Web API and Web Playback SDK.
 
 ## Requirements
 
-- **Spotify Premium**. Spotify only allows Premium accounts to stream through
-  third-party Connect clients.
-- Rust 1.85 or newer (the repo pins 1.90 via `rust-toolchain.toml`).
-- Windows: the WebView2 runtime, which comes with Windows 10 and 11.
-- Linux only: ALSA headers (`libasound2-dev` / `alsa-lib-devel`).
+- **macOS or Windows.** Playback needs a system web view that can play
+  Spotify's protected audio: WebKit on macOS, WebView2 on Windows (built into
+  Windows 10 and 11).
+- **Spotify Premium.** Spotify's Web Playback SDK only works with Premium.
+- **Your own Spotify developer app** (free, takes a few minutes): see
+  [Set up your Spotify app](#set-up-your-spotify-app).
+- To build from source: Rust 1.85 or newer (the repo pins 1.90 via
+  `rust-toolchain.toml`).
 
 ## Install
 
-With Homebrew (macOS and Linux):
+With Homebrew (macOS):
 
 ```sh
 brew install jovanfrandika/tap/irie
 ```
 
-Or download a prebuilt package for macOS, Linux or Windows from the
-[latest release](https://github.com/jovanfrandika/irie/releases/latest), unpack
-it and put `irie` on your `PATH`:
-
-```sh
-# macOS (Apple silicon) example
-curl -L https://github.com/jovanfrandika/irie/releases/latest/download/irie-v0.1.0-aarch64-apple-darwin.tar.gz | tar xz
-sudo mv irie-*/irie /usr/local/bin/
-```
-
-On macOS, if Gatekeeper blocks the binary, run `xattr -d com.apple.quarantine /usr/local/bin/irie`.
+Or download a prebuilt package for macOS or Windows from the
+[latest release](https://github.com/jovanfrandika/irie/releases/latest). The
+macOS builds are signed and notarized.
 
 Or build from source:
 
@@ -87,10 +81,34 @@ git clone https://github.com/jovanfrandika/irie && cd irie
 cargo install --path . --locked
 ```
 
+## Set up your Spotify app
+
+irie talks to Spotify through your own (free) developer app:
+
+1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard),
+   log in and accept the terms.
+2. **Create app**: any name and description. Under **APIs used**, tick
+   **Web API** and **Web Playback SDK**. Add both of these **Redirect URIs**:
+   - `https://irie.frandika.com/callback`: a page that hands the login back
+     to irie, and also works when irie runs over SSH (you paste the link)
+   - `http://127.0.0.1:8989/login`: irie's local listener
+3. Copy the **Client ID**. You don't need the client secret, because irie uses PKCE.
+4. Put it in your config (see [Configuration](#configuration) for where):
+   ```toml
+   client_id = "your-client-id"
+   redirect_uri = "https://irie.frandika.com/callback"   # optional; defaults to the local listener
+   ```
+5. Run `irie login`, then `irie`.
+
+New apps start on Spotify's **Personal** tier: only you and up to 5 accounts
+you add under **User Management** in the dashboard can use them, and they share
+one request quota. Use the same client ID on all your machines; each one logs in
+separately.
+
 ## Usage
 
 ```sh
-irie          # open the player (logs in through your browser the first time)
+irie          # open the player
 irie login    # log in again / switch account
 irie logout
 ```
@@ -99,7 +117,7 @@ irie logout
 
 | Key | Action |
 | --- | --- |
-| `1`–`6`, `tab` | switch view |
+| `1`–`5`, `tab` | switch view |
 | `space` | play / pause |
 | `n` / `p` | next / previous |
 | `←` `→` (or `,` `.`) | seek 10 s |
@@ -117,7 +135,6 @@ irie logout
 | `P` | play the whole page (album, artist, playlist) |
 | `esc` | back |
 | `t` | (Profile) change time range |
-| `c` / `i` / `y` / `e` | (Jam) start / join / copy link / end or leave |
 | `?` | help |
 | `q` | quit |
 
@@ -136,54 +153,18 @@ irie queue add is this love    # search and queue the top match
 irie me                        # profile + top artists/tracks
 irie playlists
 irie devices
-irie jam start                 # prints (and copies) the invite link
-irie jam join <link>
-irie jam status | leave
 ```
 
 ## Configuration
 
-Optional. Copy [`config.example.toml`](config.example.toml) to
-`~/Library/Application Support/irie/config.toml` (macOS) or
-`~/.config/irie/config.toml` (Linux) to change the device name, bitrate,
-volume, cache size and so on. Set `IRIE_CONFIG_DIR` to use a different directory.
+The config lives at `~/Library/Application Support/irie/config.toml` (macOS)
+or `%APPDATA%\irie\config\config.toml` (Windows). Set `IRIE_CONFIG_DIR` to use
+a different directory. `client_id` is required; everything else is optional.
+See [`config.example.toml`](config.example.toml) for every setting.
 
 Your login token is saved with `0600` permissions in the same directory.
 
-## Using your own Spotify app
-
-Without a `client_id` in your config, irie logs in with librespot's client ID
-(Spotify's own desktop-app ID). With your own registered app, these run on
-your app's client ID:
-
-- the Web API: library, search, queue, profile and playback control
-- the web player's audio (macOS and Windows), which uses the same login
-
-Only two things still use librespot's ID, because Spotify only accepts them
-from its own clients: **Jam**, and the **librespot audio backend** (Linux, or
-`backend = "librespot"`). To set up your own app:
-
-1. Open the [Spotify developer dashboard](https://developer.spotify.com/dashboard),
-   log in and accept the terms.
-2. **Create app**: any name and description. Under **APIs used**, tick
-   **Web API** and **Web Playback SDK**. Add both of these **Redirect URIs**:
-   - `https://irie.frandika.com/callback`: a page that hands the login back
-     to irie, and also works when irie runs over SSH (you paste the link)
-   - `http://127.0.0.1:8989/login`: irie's local listener
-3. Copy the **Client ID**. You don't need the client secret, because irie uses PKCE.
-4. Add it to your config:
-   ```toml
-   client_id = "your-client-id"
-   redirect_uri = "https://irie.frandika.com/callback"   # optional; defaults to the local listener
-   ```
-5. Run `irie login`, then `irie`. The first time, irie also opens a second
-   browser tab for a one-time login with librespot's ID, which Jam (and the
-   librespot backend) need. It's cached, so you won't be asked again.
-
-Apps in Spotify's development mode only work for the accounts you add under
-**User Management** in the dashboard (your own account works automatically).
-
-## Themes
+### Themes
 
 Set `theme` in the config, or press `T` to try them while irie runs:
 
@@ -194,38 +175,29 @@ Set `theme` in the config, or press `T` to try them while irie runs:
 | `halftone-dark` | monochrome ink on your terminal's background; the visualizer is shaded with dot patterns |
 | `halftone-light` | black ink on newsprint-colored paper, with the same dot shading |
 
-## Audio backends
+## How playback works
 
-Set `backend` in the config:
-
-| Backend | Platforms | How it plays |
-| --- | --- | --- |
-| `auto` (default) | all | `web` on macOS and Windows, `librespot` on Linux |
-| `web` | macOS, Windows | Spotify's Web Playback SDK in a hidden system web view (WebKit or WebView2), hosted at `https://irie.frandika.com/player` |
-| `librespot` | all | librespot, an open-source implementation of Spotify Connect. It enables the visualizer, but Spotify now refuses its decryption keys for many accounts (error `audio key 0 1`), so tracks stay silent |
-
-The web backend runs as a small helper process (`irie player-host`) with no
-window or Dock icon, and it exits when irie exits. If you use your own Spotify
-app, enable **Web Playback SDK** for it in the developer dashboard.
+irie starts a small helper process (`irie player-host`) that hosts Spotify's
+Web Playback SDK in a hidden system web view, from
+`https://irie.frandika.com/player`. It has no window or Dock icon, and it exits
+when irie exits.
 
 ## Notes and limitations
 
 - **Visualizer**: Spotify no longer offers audio analysis to third-party apps,
-  so irie analyses the audio itself, while irie is the device that's playing.
-  - librespot: irie decodes the audio, so no permission is needed.
-  - Web player (macOS 14.2+): the page can't read DRM-protected audio, so irie
-    taps its own player's output with a Core Audio process tap. The first time,
-    macOS asks whether **irie** may record audio. It only ever listens to its own
-    player, and nothing is recorded or sent anywhere. If you dismissed the prompt,
-    allow irie under System Settings → Privacy & Security → Screen & System Audio
-    Recording → System Audio Recording Only. Until irie is signed with an Apple
-    Developer ID, macOS may ask again after an upgrade.
-- **Jam**: Spotify has no public API for Jams. irie uses the same internal
-  endpoints as the official apps, so this may stop working whenever Spotify
-  changes them. Friends join with the invite link from their own Spotify app.
-- **Client ID**: by default irie logs in with the Spotify desktop client ID that
-  librespot uses, so it works with no setup. To use your own Spotify developer
-  app for the Web API, see [Using your own Spotify app](#using-your-own-spotify-app).
+  and the player's audio is DRM-protected, so irie taps its own player's output
+  with a Core Audio process tap (macOS 14.2+). The first time, macOS asks
+  whether **irie** may record audio. It only ever listens to its own player,
+  and nothing is recorded or sent anywhere. If you dismissed the prompt, allow
+  irie under System Settings → Privacy & Security → Screen & System Audio
+  Recording → System Audio Recording Only.
+- **Jam**: Spotify has no public API for Jams, so irie doesn't support them.
+  Start a Jam from the Spotify app; its queue shows up in irie.
+- **Linux**: Linux's web views can't play Spotify's protected audio, so there
+  are no Linux builds.
+- **Spotify limits for Personal-tier apps**: some data isn't available (such as
+  your plan, country and followers, or an artist's top tracks), and requests
+  share one quota. irie backs off when Spotify asks it to.
 - No social features (friend activity, messaging) by design.
 
 ## Development
@@ -236,9 +208,10 @@ cargo test           # unit tests + headless UI render test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Code map: `engine.rs` (librespot session, Connect device, PCM tap) ·
-`visualizer.rs` (FFT + smoothing) · `api.rs` (Web API) · `jam.rs` (Jam) ·
-`app.rs` (state + input) · `ui.rs` (rendering) · `auth.rs` (OAuth).
+Code map: `webplayer.rs` / `webhost.rs` (the web player and its helper) ·
+`capture.rs` (Core Audio tap) · `tap.rs` + `visualizer.rs` (audio buffer, FFT) ·
+`api.rs` (Web API) · `app.rs` (state + input) · `ui.rs` (rendering) ·
+`auth.rs` / `oauth.rs` (login) · `lyrics.rs` · `touchbar.rs` · `theme.rs`.
 
 ## License
 

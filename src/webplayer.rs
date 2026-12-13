@@ -3,8 +3,8 @@
 
 use crate::app::Msg;
 use crate::auth::Auth;
-use crate::engine::Tap;
 use crate::hostproc::{HostProc, Writer};
+use crate::tap::Tap;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::sync::Arc;
@@ -112,7 +112,7 @@ impl WebSpeaker {
                             continue;
                         }
                         SpeakerEvent::Error(
-                            "this system's web view can't play protected audio; set backend = \"librespot\"".into(),
+                            "this system's web view can't play protected audio, so irie can only control other devices here".into(),
                         )
                     }
                     "ready" => SpeakerEvent::Ready(s("device_id")),

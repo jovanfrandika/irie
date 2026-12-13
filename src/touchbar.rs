@@ -6,7 +6,7 @@
 //! it shows over whatever app is in front, with a ♪ button in the Control
 //! Strip to bring it back. On Macs without a Touch Bar it does nothing.
 
-use crate::engine::Tap;
+use crate::tap::Tap;
 use crate::visualizer::{Analyzer, FFT_SIZE};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObject, Sel};

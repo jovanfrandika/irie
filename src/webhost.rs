@@ -92,7 +92,7 @@ pub fn run(url: &str, touch_bar: bool) -> ! {
     // Capture our own audio output for the visualizer (raw mono f32 on
     // stderr), and also feed it to the Touch Bar's visualizer.
     #[cfg(target_os = "macos")]
-    let tb_tap = crate::engine::Tap::realtime(48_000);
+    let tb_tap = crate::tap::Tap::realtime(48_000);
     #[cfg(target_os = "macos")]
     let mut touch = if touch_bar {
         objc2::MainThreadMarker::new()
@@ -162,7 +162,7 @@ pub fn run(url: &str, touch_bar: bool) -> ! {
 #[cfg(target_os = "macos")]
 struct TeeTap<W> {
     inner: W,
-    tap: crate::engine::Tap,
+    tap: crate::tap::Tap,
     rest: Vec<u8>,
 }
 

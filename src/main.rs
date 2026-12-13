@@ -4,11 +4,10 @@ mod auth;
 #[cfg(target_os = "macos")]
 mod capture;
 mod config;
-mod engine;
 mod hostproc;
-mod jam;
 mod lyrics;
 mod oauth;
+mod tap;
 mod theme;
 #[cfg(target_os = "macos")]
 mod touchbar;
@@ -63,32 +62,12 @@ enum Cmd {
     Playlists,
     /// List Spotify Connect devices
     Devices,
-    /// Run only the audio engine, without the TUI (for debugging or as a speaker)
-    #[command(hide = true)]
-    Daemon,
-    /// Spotify Jam: start, join, leave or show a shared session (experimental)
-    Jam {
-        #[command(subcommand)]
-        action: Option<JamCmd>,
-    },
 }
 
 #[derive(Subcommand)]
 enum QueueCmd {
     /// Search for a track and add the best match to the queue
     Add { query: Vec<String> },
-}
-
-#[derive(Subcommand)]
-enum JamCmd {
-    /// Show the current Jam
-    Status,
-    /// Start a Jam on the active device and print the invite link
-    Start,
-    /// Join a Jam from an invite link
-    Join { link: String },
-    /// Leave the Jam (or end it, if you're the host)
-    Leave,
 }
 
 fn main() {
@@ -149,12 +128,11 @@ async fn run() -> Result<()> {
 
     match cli.cmd {
         None => tui(cfg, paths, api).await,
-        Some(Cmd::Daemon) => daemon(cfg, paths, api).await,
-        Some(cmd) => command(cmd, &cfg, &paths, &api).await,
+        Some(cmd) => command(cmd, &api).await,
     }
 }
 
-async fn command(cmd: Cmd, cfg: &Config, paths: &Paths, api: &Api) -> Result<()> {
+async fn command(cmd: Cmd, api: &Api) -> Result<()> {
     let print_track = |t: &api::Track| println!("{} — {}", t.name, t.artist_line());
     match cmd {
         Cmd::Status => match api.playback().await? {
@@ -277,52 +255,7 @@ async fn command(cmd: Cmd, cfg: &Config, paths: &Paths, api: &Api) -> Result<()>
                 );
             }
         }
-        Cmd::Jam { action } => {
-            let token = api.auth().access_token().await?;
-            let session = engine::connect_session(cfg, paths, &token).await?;
-            let jam = jam::Jam::new(session);
-            let show = |s: &jam::JamSession| {
-                println!("{} a Jam", if s.is_host { "Hosting" } else { "In" });
-                println!("  invite: {}", s.link());
-                for m in &s.members {
-                    println!("  • {}{}", m.name, if m.is_host { " (host)" } else { "" });
-                }
-            };
-            match action.unwrap_or(JamCmd::Status) {
-                JamCmd::Status => match jam.current().await? {
-                    Some(s) => show(&s),
-                    None => println!("Not in a Jam."),
-                },
-                JamCmd::Start => {
-                    let dev = api
-                        .playback()
-                        .await?
-                        .and_then(|p| p.device)
-                        .and_then(|d| d.id);
-                    let s = jam.start(dev.as_deref()).await?;
-                    show(&s);
-                    if jam::copy_to_clipboard(&s.link()) {
-                        println!("  (link copied to clipboard)");
-                    }
-                }
-                JamCmd::Join { link } => show(&jam.join(&link).await?),
-                JamCmd::Leave => match jam.current().await? {
-                    Some(s) => {
-                        jam.leave(&s).await?;
-                        println!(
-                            "{}",
-                            if s.is_host {
-                                "Ended the Jam."
-                            } else {
-                                "Left the Jam."
-                            }
-                        );
-                    }
-                    None => println!("Not in a Jam."),
-                },
-            }
-        }
-        Cmd::Login | Cmd::Logout | Cmd::Daemon => unreachable!(),
+        Cmd::Login | Cmd::Logout => unreachable!(),
     }
     Ok(())
 }
@@ -340,50 +273,36 @@ fn no_device_hint(e: anyhow::Error) -> anyhow::Error {
 async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
 
-    let backend = cfg.backend.resolve();
-    let mut engine = None;
     let mut speaker = None;
-    match backend {
-        config::Backend::Web => {
-            match webplayer::WebSpeaker::spawn(
-                &cfg.player_url,
-                &cfg.device_name,
-                cfg.touch_bar,
-                api.auth().clone(),
-                tx.clone(),
-            )
-            .await
-            {
-                Ok(s) => speaker = Some(s),
-                Err(e) => {
-                    eprintln!("warning: {e:#}\nContinuing as a remote control only.");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }
-            // Jam talks to Spotify's internal API through a session; connect one in the background.
-            let (cfg2, paths2, auth, tx2) =
-                (cfg.clone(), Paths::new()?, api.auth().clone(), tx.clone());
-            tokio::spawn(async move {
-                let Ok(token) = auth.access_token().await else {
-                    return;
-                };
-                if let Ok(session) = engine::connect_session(&cfg2, &paths2, &token).await {
-                    let _ = tx2.send(Msg::JamReady(Arc::new(jam::Jam::new(session))));
-                }
-            });
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    match webplayer::WebSpeaker::spawn(
+        &cfg.player_url,
+        &cfg.device_name,
+        cfg.touch_bar,
+        api.auth().clone(),
+        tx.clone(),
+    )
+    .await
+    {
+        Ok(s) => speaker = Some(s),
+        Err(e) => {
+            eprintln!("warning: {e:#}\nContinuing as a remote control only.");
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        _ => engine = start_librespot(&cfg, &paths, &api, &tx).await?,
+    }
+    // Old librespot caches (credentials, up to 1 GB of audio) are no longer used.
+    for dir in ["session", "audio"] {
+        let _ = std::fs::remove_dir_all(paths.cache_dir.join(dir));
     }
 
     let mut app = App::new(
         api,
-        engine.clone(),
         speaker.clone(),
         cfg.device_name.clone(),
         cfg.autoconnect,
         tx.clone(),
     );
-    if engine.is_none() && speaker.is_none() {
+    if speaker.is_none() {
         app.engine_error = Some("engine offline".into());
     }
     app.startup();
@@ -415,61 +334,10 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     .await;
     ratatui::restore();
 
-    if let Some(e) = engine {
-        e.shutdown();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
     if let Some(s) = speaker {
         s.shutdown().await;
     }
     result
-}
-
-async fn start_librespot(
-    cfg: &Config,
-    paths: &Paths,
-    api: &Api,
-    tx: &tokio::sync::mpsc::UnboundedSender<Msg>,
-) -> Result<Option<Arc<engine::Engine>>> {
-    eprintln!("Connecting to Spotify…");
-    let token = api.auth().access_token().await?;
-    let mut started = Err(anyhow::anyhow!("not started"));
-    for fresh in [false, true] {
-        let (creds, cached) = engine::streaming_credentials(cfg, paths, &token, fresh).await?;
-        started = engine::Engine::start(cfg, paths, creds).await;
-        if started.is_ok() || !cached {
-            break;
-        }
-        // Cached credentials went stale: forget them and log in again.
-        engine::forget_streaming(paths);
-    }
-    Ok(match started {
-        Ok((engine, task)) => {
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                task.await;
-                let _ = tx2.send(Msg::EngineDown(
-                    "Audio engine disconnected; restart irie to play here".into(),
-                ));
-            });
-            let engine = Arc::new(engine);
-            let mut events = engine.events();
-            let tx3 = tx.clone();
-            tokio::spawn(async move {
-                while let Some(ev) = events.recv().await {
-                    if tx3.send(Msg::Player(ev)).is_err() {
-                        break;
-                    }
-                }
-            });
-            Some(engine)
-        }
-        Err(e) => {
-            eprintln!("warning: {e:#}\nContinuing as a remote control only.");
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            None
-        }
-    })
 }
 
 /// `IRIE_LOG=debug` (or any env_logger filter) writes logs to irie's cache
@@ -504,34 +372,4 @@ fn init_logging(paths: &Paths, to_stderr: bool) {
         }
     }
     let _ = b.try_init();
-}
-
-async fn daemon(cfg: Config, paths: Paths, api: Api) -> Result<()> {
-    let token = api.auth().access_token().await?;
-    let (creds, _) = engine::streaming_credentials(&cfg, &paths, &token, false).await?;
-    let (engine, task) = engine::Engine::start(&cfg, &paths, creds).await?;
-    println!(
-        "device \"{}\" id={} ready",
-        cfg.device_name, engine.device_id
-    );
-    let mut events = engine.events();
-    let tap = engine.tap.clone();
-    let mut buf = vec![0f32; 4096];
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tokio::pin!(task);
-    loop {
-        tokio::select! {
-            Some(ev) = events.recv() => println!("event: {ev:?}"),
-            _ = tick.tick() => {
-                if tap.snapshot(&mut buf) {
-                    let rms = (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
-                    println!("audio: rms={rms:.4} volume={}%", engine.volume_pct());
-                }
-            }
-            _ = &mut task => { println!("engine stopped"); break; }
-            _ = tokio::signal::ctrl_c() => break,
-        }
-    }
-    engine.shutdown();
-    Ok(())
 }
