@@ -26,6 +26,8 @@ pub enum SpeakerEvent {
     NotReady,
     Changed,
     Error(String),
+    /// A Touch Bar button was tapped (prev, toggle, stop, next, repeat, theme, visual).
+    TouchBar(String),
     /// `None` when capture works, otherwise why the visualizer can't run.
     Capture(Option<String>),
     Exited,
@@ -133,6 +135,7 @@ impl WebSpeaker {
                         last_state = key;
                         SpeakerEvent::Changed
                     }
+                    "touchbar" => SpeakerEvent::TouchBar(s("action")),
                     "diag" => {
                         log::info!("player diag: {line}");
                         continue;
@@ -184,6 +187,11 @@ impl WebSpeaker {
         let mut stdin = self.stdin.lock().await;
         let _ = stdin.write_all(format!("{v}\n").as_bytes()).await;
         let _ = stdin.flush().await;
+    }
+
+    /// Tell the Touch Bar what to show (play state, repeat, theme, visual style).
+    pub async fn touch_bar_state(&self, state: Value) {
+        self.send(serde_json::json!({ "touchbar": state })).await;
     }
 
     pub async fn command(&self, cmd: &str, arg: Value) {

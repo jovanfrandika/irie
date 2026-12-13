@@ -33,10 +33,11 @@ terminal.
 - **Lyrics**: press `L` for time-synced lyrics that follow the song, from
   [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
   track's title, artist, album and length are sent to look them up.
-- **Touch Bar** (MacBook Pro with a Touch Bar): playable synth keys on a
-  pentatonic scale, plus a visualizer strip that moves with the music. It
-  shows over whatever app is in front; the ♪ button in the Control Strip brings
-  it back. Turn it off with `touch_bar = false`.
+- **Touch Bar** (MacBook Pro with a Touch Bar): previous, play/pause, stop,
+  next and repeat buttons, `T` and `V` buttons to switch the theme and the
+  visualizer style, and a visualizer strip that moves with the music in the
+  current theme's colors. It shows over whatever app is in front; the ♪ button
+  in the Control Strip brings it back. Turn it off with `touch_bar = false`.
 - **Library**: your playlists and Liked Songs. Open one, play from any track, or
   queue tracks.
 - **Search**: tracks, artists, albums and playlists.

@@ -17,6 +17,9 @@ use wry::WebViewBuilder;
 
 enum Ev {
     Js(String),
+    /// irie's state to show on the Touch Bar.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    TouchBar(serde_json::Value),
     Quit,
 }
 
@@ -119,6 +122,14 @@ pub fn run(url: &str, touch_bar: bool) -> ! {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                && let Some(state) = v.get("touchbar")
+            {
+                if proxy.send_event(Ev::TouchBar(state.clone())).is_err() {
+                    return;
+                }
+                continue;
+            }
             if let Some(js) = js_for(&line)
                 && proxy.send_event(Ev::Js(js)).is_err()
             {
@@ -145,6 +156,14 @@ pub fn run(url: &str, touch_bar: bool) -> ! {
         match event {
             Event::UserEvent(Ev::Js(js)) => {
                 let _ = webview.evaluate_script(&js);
+            }
+            #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+            Event::UserEvent(Ev::TouchBar(state)) =>
+            {
+                #[cfg(target_os = "macos")]
+                if let Some(t) = touch.as_mut() {
+                    t.set_state(&state);
+                }
             }
             Event::UserEvent(Ev::Quit) => {
                 #[cfg(target_os = "macos")]

@@ -1,118 +1,62 @@
-//! macOS Touch Bar: playable synth keys and a visualizer strip.
+//! macOS Touch Bar: playback buttons, theme / visualizer switches, and a
+//! visualizer strip that moves with the music in the current theme's colors.
 //!
 //! Lives in the player helper (`irie player-host`). A terminal app is never
 //! the frontmost app's Touch Bar owner, so this uses the same private
 //! DFRFoundation "system modal" Touch Bar that tools like Pock and MTMR use:
 //! it shows over whatever app is in front, with a ♪ button in the Control
 //! Strip to bring it back. On Macs without a Touch Bar it does nothing.
+//!
+//! Button presses are written to stdout as `{"type":"touchbar","action":...}`
+//! for irie to act on; irie sends back the state to display (`set_state`).
 
 use crate::tap::Tap;
-use crate::visualizer::{Analyzer, FFT_SIZE};
+use crate::theme::{ThemeName, th};
+use crate::visualizer::{Analyzer, FFT_SIZE, Mode};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, NSObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSButton, NSColor, NSCustomTouchBarItem, NSTextField, NSTouchBar, NSTouchBarItem,
-    NSView,
+    NSBezierPath, NSButton, NSColor, NSCustomTouchBarItem, NSTouchBar, NSTouchBarItem, NSView,
 };
 use objc2_foundation::{NSArray, NSObjectProtocol, NSPoint, NSRect, NSSet, NSSize, NSString};
-use rodio::{OutputStream, Source};
-use std::cell::RefCell;
+use ratatui::style::Color;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_void};
-use std::time::Duration;
+use std::io::Write;
 
 const TRAY_ID: &str = "com.frandika.irie.touchbar";
-const BANDS: usize = 28;
-const BAR_WIDTH: f64 = 250.0;
-const KEY_WIDTH: f64 = 38.0;
+const BANDS: usize = 36;
+const VIZ_WIDTH: f64 = 420.0;
+const BUTTON_WIDTH: f64 = 40.0;
+const WAVE_POINTS: usize = 140;
 
-/// A pentatonic scale: any combination sounds fine over most songs.
-const NOTES: [(&str, f32); 8] = [
-    ("C", 261.63),
-    ("D", 293.66),
-    ("E", 329.63),
-    ("G", 392.00),
-    ("A", 440.00),
-    ("C", 523.25),
-    ("D", 587.33),
-    ("E", 659.25),
+/// Buttons, in order: (identifier suffix, initial title, action sent to irie).
+const BUTTONS: [(&str, &str, &str); 7] = [
+    ("prev", "⏮", "prev"),
+    ("toggle", "▶", "toggle"),
+    ("stop", "⏹", "stop"),
+    ("next", "⏭", "next"),
+    ("repeat", "↻", "repeat"),
+    ("theme", "T", "theme"),
+    ("visual", "V", "visual"),
 ];
-
-// ---------- synth ----------
-
-/// A short plucked tone: sine plus a soft octave, quick attack, exponential decay.
-struct Pluck {
-    hz: f32,
-    n: u32,
-    len: u32,
-}
-
-const RATE: u32 = 48_000;
-
-impl Iterator for Pluck {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        if self.n >= self.len {
-            return None;
-        }
-        let t = self.n as f32 / RATE as f32;
-        self.n += 1;
-        let env = (t * 120.0).min(1.0) * (-t * 5.5).exp();
-        let s = (std::f32::consts::TAU * self.hz * t).sin()
-            + 0.25 * (2.0 * std::f32::consts::TAU * self.hz * t).sin();
-        Some(0.18 * env * s)
-    }
-}
-
-impl Source for Pluck {
-    fn current_span_len(&self) -> Option<usize> {
-        Some((self.len - self.n) as usize)
-    }
-    fn channels(&self) -> u16 {
-        1
-    }
-    fn sample_rate(&self) -> u32 {
-        RATE
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        Some(Duration::from_secs_f32(self.len as f32 / RATE as f32))
-    }
-}
 
 // ---------- Objective-C classes ----------
 
-pub struct KeyIvars {
-    stream: RefCell<Option<OutputStream>>,
-}
-
 define_class!(
-    /// Receives taps from the synth keys and the Control Strip button.
+    /// Receives button taps and the Control Strip button.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = KeyIvars]
     struct IrieTouchTarget;
 
     impl IrieTouchTarget {
-        #[unsafe(method(key:))]
-        fn key(&self, sender: &NSButton) {
-            let i = sender.tag() as usize;
-            let Some((_, hz)) = NOTES.get(i) else { return };
-            let mut stream = self.ivars().stream.borrow_mut();
-            if stream.is_none() {
-                match rodio::OutputStreamBuilder::open_default_stream() {
-                    Ok(mut s) => {
-                        s.log_on_drop(false);
-                        *stream = Some(s);
-                    }
-                    Err(e) => {
-                        log::warn!("touch bar synth: no audio output: {e}");
-                        return;
-                    }
-                }
-            }
-            if let Some(s) = stream.as_ref() {
-                s.mixer().add(Pluck { hz: *hz, n: 0, len: (RATE as f32 * 0.6) as u32 });
-            }
+        #[unsafe(method(button:))]
+        fn button(&self, sender: &NSButton) {
+            let Some((_, _, action)) = BUTTONS.get(sender.tag() as usize) else { return };
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{}", serde_json::json!({ "type": "touchbar", "action": action }));
+            let _ = out.flush();
         }
 
         #[unsafe(method(present:))]
@@ -126,47 +70,183 @@ define_class!(
     unsafe impl NSObjectProtocol for IrieTouchTarget {}
 );
 
-pub struct BarsIvars {
+pub struct VizIvars {
     levels: RefCell<Vec<f32>>,
+    wave: RefCell<Vec<f32>>,
+    mode: Cell<Mode>,
 }
 
 define_class!(
-    /// Draws the visualizer bars.
+    /// Draws the visualizer in the current theme and style.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = BarsIvars]
-    struct IrieBarsView;
+    #[ivars = VizIvars]
+    struct IrieVizView;
 
-    impl IrieBarsView {
+    impl IrieVizView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             let b = self.bounds();
-            let levels = self.ivars().levels.borrow();
-            let n = levels.len().max(1) as f64;
-            let w = b.size.width / n;
-            for (i, &l) in levels.iter().enumerate() {
-                let l = l.clamp(0.0, 1.0) as f64;
-                let h = (l * b.size.height).max(2.0);
-                // Green -> gold -> red, like irie's terminal spectrum.
-                let hue = 0.36 - 0.36 * l;
-                let color = NSColor::colorWithCalibratedHue_saturation_brightness_alpha(hue, 0.85, 0.95, 1.0);
-                color.setFill();
-                let r = NSRect::new(NSPoint::new(i as f64 * w + 1.0, 0.0), NSSize::new((w - 2.0).max(1.0), h));
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.5, 1.5).fill();
+            match self.ivars().mode.get() {
+                Mode::Wave => draw_wave(&self.ivars().wave.borrow(), b),
+                mode => draw_bars(&self.ivars().levels.borrow(), b, mode == Mode::Mirror),
             }
         }
 
         #[unsafe(method(intrinsicContentSize))]
         fn intrinsic_content_size(&self) -> NSSize {
-            NSSize::new(BAR_WIDTH, 30.0)
+            NSSize::new(VIZ_WIDTH, 30.0)
         }
     }
 
-    unsafe impl NSObjectProtocol for IrieBarsView {}
+    unsafe impl NSObjectProtocol for IrieVizView {}
 );
 
 thread_local! {
     static TOUCH_BAR: RefCell<Option<Retained<NSTouchBar>>> = const { RefCell::new(None) };
+}
+
+// ---------- drawing ----------
+
+fn rgb(c: Color) -> Option<(f64, f64, f64)> {
+    match c {
+        Color::Rgb(r, g, b) => Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0)),
+        Color::White => Some((1.0, 1.0, 1.0)),
+        Color::Black => Some((0.0, 0.0, 0.0)),
+        _ => None,
+    }
+}
+
+fn ns(c: (f64, f64, f64), alpha: f64) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(c.0, c.1, c.2, alpha)
+}
+
+fn lum(c: (f64, f64, f64)) -> f64 {
+    0.2126 * c.0 + 0.7152 * c.1 + 0.0722 * c.2
+}
+
+/// The Touch Bar is always black, so halftone themes draw with whichever of
+/// their ink and paper colors is lighter.
+fn halftone_ink() -> (f64, f64, f64) {
+    let t = th();
+    let fg = rgb(t.fg).unwrap_or((0.9, 0.9, 0.9));
+    match rgb(t.bg) {
+        Some(bg) if lum(bg) > lum(fg) => bg,
+        _ => fg,
+    }
+}
+
+/// The theme's accent → gold → red gradient at height fraction `f`.
+fn gradient(f: f64) -> (f64, f64, f64) {
+    let t = th();
+    let (a, g, r) = (
+        rgb(t.accent).unwrap_or((0.12, 0.84, 0.38)),
+        rgb(t.gold).unwrap_or((0.98, 0.78, 0.16)),
+        rgb(t.red).unwrap_or((0.9, 0.24, 0.2)),
+    );
+    let mix = |x: (f64, f64, f64), y: (f64, f64, f64), k: f64| {
+        (
+            x.0 + (y.0 - x.0) * k,
+            x.1 + (y.1 - x.1) * k,
+            x.2 + (y.2 - x.2) * k,
+        )
+    };
+    if f < 0.55 {
+        mix(a, g, f / 0.55)
+    } else {
+        mix(g, r, (f - 0.55) / 0.45)
+    }
+}
+
+fn fill_rect(x: f64, y: f64, w: f64, h: f64) {
+    let r = NSRect::new(NSPoint::new(x, y), NSSize::new(w.max(0.5), h.max(0.5)));
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.0, 1.0).fill();
+}
+
+fn dot(cx: f64, cy: f64, radius: f64) {
+    let r = NSRect::new(
+        NSPoint::new(cx - radius, cy - radius),
+        NSSize::new(radius * 2.0, radius * 2.0),
+    );
+    NSBezierPath::bezierPathWithOvalInRect(r).fill();
+}
+
+fn draw_bars(levels: &[f32], b: NSRect, mirror: bool) {
+    let n = levels.len().max(1) as f64;
+    let w = b.size.width / n;
+    let h = b.size.height;
+    let halftone = th().halftone;
+    let ink = halftone_ink();
+    for (i, &l) in levels.iter().enumerate() {
+        let l = (l as f64).clamp(0.0, 1.0);
+        let x = i as f64 * w;
+        let (base, span) = if mirror { (h / 2.0, h / 2.0) } else { (0.0, h) };
+        let top = l * span;
+        if halftone {
+            // Rows of dots that shrink toward the top: newsprint halftone.
+            let step = 3.4;
+            let mut y = 1.7;
+            while y <= top.max(1.7) {
+                let frac = y / span;
+                let radius = (1.45 * (1.0 - 0.55 * frac)).max(0.5);
+                ns(ink, 1.0).setFill();
+                dot(x + w / 2.0, base + y - 1.0, radius);
+                if mirror {
+                    ns(ink, 0.45).setFill();
+                    dot(x + w / 2.0, base - y + 1.0, radius);
+                }
+                y += step;
+            }
+        } else {
+            // Draw in slices so the colour climbs the theme gradient.
+            let slices = 6;
+            for s in 0..slices {
+                let y0 = top * s as f64 / slices as f64;
+                let y1 = top * (s + 1) as f64 / slices as f64;
+                let c = gradient(y1 / span);
+                ns(c, 1.0).setFill();
+                fill_rect(
+                    x + 1.0,
+                    base + y0,
+                    w - 2.0,
+                    (y1 - y0).max(if s == 0 { 1.5 } else { 0.0 }),
+                );
+                if mirror {
+                    ns(c, 0.45).setFill();
+                    fill_rect(x + 1.0, base - y1, w - 2.0, y1 - y0);
+                }
+            }
+        }
+    }
+}
+
+fn draw_wave(samples: &[f32], b: NSRect) {
+    if samples.len() < 2 {
+        return;
+    }
+    let mid = b.size.height / 2.0;
+    let step = b.size.width / (samples.len() - 1) as f64;
+    let path = NSBezierPath::bezierPath();
+    for (i, &s) in samples.iter().enumerate() {
+        let p = NSPoint::new(
+            i as f64 * step,
+            mid + (s as f64 * 2.5).clamp(-1.0, 1.0) * (mid - 1.5),
+        );
+        if i == 0 {
+            path.moveToPoint(p)
+        } else {
+            path.lineToPoint(p)
+        }
+    }
+    path.setLineWidth(1.6);
+    let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs())) as f64;
+    let c = if th().halftone {
+        halftone_ink()
+    } else {
+        gradient((peak * 2.5).min(1.0))
+    };
+    ns(c, 1.0).setStroke();
+    path.stroke();
 }
 
 // ---------- private API ----------
@@ -214,9 +294,12 @@ fn present(bar: &NSTouchBar) {
     }
 }
 
+// ---------- public ----------
+
 /// The running Touch Bar. Keep it alive for as long as it should show.
 pub struct TouchBar {
-    bars: Retained<IrieBarsView>,
+    viz: Retained<IrieVizView>,
+    buttons: Vec<Retained<NSButton>>,
     _target: Retained<IrieTouchTarget>,
     tray: Retained<NSCustomTouchBarItem>,
     tap: Tap,
@@ -239,17 +322,17 @@ impl TouchBar {
             return None;
         }
 
-        let target = IrieTouchTarget::alloc(mtm).set_ivars(KeyIvars {
-            stream: RefCell::new(None),
-        });
         // SAFETY: plain NSObject init.
-        let target: Retained<IrieTouchTarget> = unsafe { msg_send![super(target), init] };
-        let bars = IrieBarsView::alloc(mtm).set_ivars(BarsIvars {
+        let target: Retained<IrieTouchTarget> =
+            unsafe { msg_send![IrieTouchTarget::alloc(mtm), init] };
+        let viz = IrieVizView::alloc(mtm).set_ivars(VizIvars {
             levels: RefCell::new(vec![0.0; BANDS]),
+            wave: RefCell::new(Vec::new()),
+            mode: Cell::new(Mode::Bars),
         });
-        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(BAR_WIDTH, 30.0));
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(VIZ_WIDTH, 30.0));
         // SAFETY: NSView designated initializer.
-        let bars: Retained<IrieBarsView> = unsafe { msg_send![super(bars), initWithFrame: frame] };
+        let viz: Retained<IrieVizView> = unsafe { msg_send![super(viz), initWithFrame: frame] };
 
         let mut items: Vec<Retained<NSTouchBarItem>> = Vec::new();
         let mut ids: Vec<Retained<NSString>> = Vec::new();
@@ -262,25 +345,25 @@ impl TouchBar {
             ids.push(ident);
         };
 
-        let label = NSTextField::labelWithString(&NSString::from_str("irie"), mtm);
-        add("com.frandika.irie.label", &label);
-        for (i, (name, _)) in NOTES.iter().enumerate() {
-            // SAFETY: target implements key:.
+        let mut buttons = Vec::new();
+        for (i, (id, title, _)) in BUTTONS.iter().enumerate() {
+            // SAFETY: target implements button:.
             let b = unsafe {
                 NSButton::buttonWithTitle_target_action(
-                    &NSString::from_str(name),
+                    &NSString::from_str(title),
                     Some(&target),
-                    Some(sel!(key:)),
+                    Some(sel!(button:)),
                     mtm,
                 )
             };
             b.setTag(i as isize);
             b.widthAnchor()
-                .constraintEqualToConstant(KEY_WIDTH)
+                .constraintEqualToConstant(BUTTON_WIDTH)
                 .setActive(true);
-            add(&format!("com.frandika.irie.key.{i}"), &b);
+            add(&format!("com.frandika.irie.{id}"), &b);
+            buttons.push(b);
         }
-        add("com.frandika.irie.bars", &bars);
+        add("com.frandika.irie.viz", &viz);
 
         let bar = NSTouchBar::new(mtm);
         bar.setDefaultItemIdentifiers(&NSArray::from_retained_slice(&ids));
@@ -329,7 +412,8 @@ impl TouchBar {
         let mut analyzer = Analyzer::default();
         analyzer.sample_rate = tap.rate();
         Some(Self {
-            bars,
+            viz,
+            buttons,
             _target: target,
             tray,
             tap,
@@ -337,13 +421,52 @@ impl TouchBar {
         })
     }
 
+    /// Show irie's current state: play/pause, repeat, theme and visual style.
+    pub fn set_state(&mut self, state: &serde_json::Value) {
+        let s = |k: &str| state.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+        if let Ok(theme) = serde_json::from_value::<ThemeName>(state["theme"].clone()) {
+            crate::theme::set(theme);
+        }
+        let mode = match s("visual") {
+            "mirror" => Mode::Mirror,
+            "oscilloscope" => Mode::Wave,
+            _ => Mode::Bars,
+        };
+        self.viz.ivars().mode.set(mode);
+        let playing = state
+            .get("playing")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let repeat = match s("repeat") {
+            "context" => "🔁",
+            "track" => "🔂",
+            _ => "↻",
+        };
+        for (b, title) in [
+            (&self.buttons[1], if playing { "⏸" } else { "▶" }),
+            (&self.buttons[4], repeat),
+        ] {
+            b.setTitle(&NSString::from_str(title));
+        }
+        self.viz.setNeedsDisplay(true);
+    }
+
     /// Advance the visualizer; call ~30 times a second on the main thread.
     pub fn tick(&mut self) {
         self.analyzer.sample_rate = self.tap.rate();
         let has_audio = self.tap.snapshot(&mut self.analyzer.samples[..FFT_SIZE]);
         self.analyzer.update(BANDS, has_audio);
-        *self.bars.ivars().levels.borrow_mut() = self.analyzer.bands.clone();
-        self.bars.setNeedsDisplay(true);
+        *self.viz.ivars().levels.borrow_mut() = self.analyzer.bands.clone();
+        if self.viz.ivars().mode.get() == Mode::Wave {
+            let s = &self.analyzer.samples;
+            let span = s.len().min(1024);
+            let start = s.len() - span;
+            let wave: Vec<f32> = (0..WAVE_POINTS)
+                .map(|i| s[start + i * span / WAVE_POINTS])
+                .collect();
+            *self.viz.ivars().wave.borrow_mut() = wave;
+        }
+        self.viz.setNeedsDisplay(true);
     }
 }
 

@@ -200,6 +200,8 @@ pub struct App {
     profile_loaded: bool,
     /// Why the web player's audio can't be visualized, if it can't.
     pub capture_problem: Option<String>,
+    /// Last state sent to the Touch Bar.
+    touch_bar_state: Option<String>,
     /// Show lyrics instead of the visualizer on Now Playing.
     pub show_lyrics: bool,
     /// Last track whose lookup failed (not retried until it changes or L).
@@ -266,6 +268,7 @@ impl App {
             last_poll: Instant::now(),
             profile_loaded: false,
             capture_problem: None,
+            touch_bar_state: None,
             show_lyrics: false,
             lyrics_failed: None,
             lyrics: Default::default(),
@@ -1085,6 +1088,16 @@ impl App {
                 }
                 SpeakerEvent::Error(e) => self.error(e),
                 SpeakerEvent::Capture(problem) => self.capture_problem = problem,
+                SpeakerEvent::TouchBar(action) => match action.as_str() {
+                    "toggle" => self.toggle_play(),
+                    "prev" => self.skip(false),
+                    "next" => self.skip(true),
+                    "stop" => self.stop(),
+                    "repeat" => self.cycle_repeat(),
+                    "theme" => self.cycle_theme(),
+                    "visual" => self.viz_mode = self.viz_mode.next(),
+                    _ => {}
+                },
                 SpeakerEvent::Exited => {
                     self.engine_error = Some("web player stopped".into());
                     self.device_id = None;
@@ -1094,7 +1107,46 @@ impl App {
         }
     }
 
+    fn cycle_theme(&mut self) {
+        let next = crate::theme::th().name.next();
+        crate::theme::set(next);
+        self.info(format!(
+            "Theme: {0} (add theme = \"{0}\" to your config to keep it)",
+            next.label()
+        ));
+    }
+
+    /// Spotify has no stop: pause and go back to the start of the track.
+    fn stop(&mut self) {
+        if self.playback.as_ref().is_some_and(|p| p.is_playing) {
+            self.toggle_play();
+        }
+        let back = self.progress_ms() as i64;
+        self.seek_by(-back);
+    }
+
+    /// Keep the Touch Bar showing what the terminal shows.
+    fn sync_touch_bar(&mut self) {
+        let Some(sp) = self.speaker.clone() else {
+            return;
+        };
+        let pb = self.playback.as_ref();
+        let state = serde_json::json!({
+            "playing": pb.is_some_and(|p| p.is_playing),
+            "repeat": pb.map(|p| p.repeat_state.as_str()).unwrap_or("off"),
+            "theme": crate::theme::th().name.label(),
+            "visual": self.viz_mode.label(),
+        });
+        let key = state.to_string();
+        if self.touch_bar_state.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.touch_bar_state = Some(key);
+        tokio::spawn(async move { sp.touch_bar_state(state).await });
+    }
+
     pub fn on_tick(&mut self, bands: usize) {
+        self.sync_touch_bar();
         let tap = self.speaker.as_ref().map(|sp| sp.tap.clone());
         let has_audio = match tap {
             Some(t) => {
@@ -1173,14 +1225,7 @@ impl App {
                     self.load_lyrics();
                 }
             }
-            KeyCode::Char('T') => {
-                let next = crate::theme::th().name.next();
-                crate::theme::set(next);
-                self.info(format!(
-                    "Theme: {0} (add theme = \"{0}\" to your config to keep it)",
-                    next.label()
-                ));
-            }
+            KeyCode::Char('T') => self.cycle_theme(),
             KeyCode::Char('/') => {
                 self.set_tab(Tab::Search);
                 self.search_editing = true;

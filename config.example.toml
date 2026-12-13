@@ -8,6 +8,6 @@ redirect_uri = "https://irie.frandika.com/callback"   # or leave out for http://
 device_name = "irie"     # name shown in Spotify's device lists
 autoconnect = true       # take over playback on start if nothing is playing
 theme = "dark"           # "dark", "light", "halftone-dark" or "halftone-light" (T cycles them)
-touch_bar = true         # synth keys + visualizer on the MacBook Touch Bar
+touch_bar = true         # controls + visualizer on the MacBook Touch Bar
 oauth_port = 8989        # local port irie listens on for the login
 # player_url = "https://irie.frandika.com/player"
