@@ -139,6 +139,7 @@ pub enum Msg {
         rows: Vec<Item>,
     },
     Shows(Vec<Show>),
+    Cover(Option<crate::theme::Palette>),
     Search(Vec<Item>),
     Queue(Queue),
     Top {
@@ -212,6 +213,8 @@ pub struct App {
     profile_loaded: bool,
     /// Why the web player's audio can't be visualized, if it can't.
     pub capture_problem: Option<String>,
+    /// Cover whose colors the auto theme last asked for.
+    cover_url: Option<String>,
     /// Last state sent to the Touch Bar.
     touch_bar_state: Option<String>,
     /// Show lyrics instead of the visualizer on Now Playing.
@@ -287,6 +290,7 @@ impl App {
             last_poll: Instant::now(),
             profile_loaded: false,
             capture_problem: None,
+            cover_url: None,
             touch_bar_state: None,
             show_lyrics: false,
             show_transcript: true,
@@ -1102,6 +1106,7 @@ impl App {
                 self.playback_loaded = true;
                 self.maybe_autoconnect();
                 self.load_lyrics();
+                self.load_cover();
             }
             Msg::Lyrics { uri, lyrics } => {
                 if lyrics.is_none() {
@@ -1137,6 +1142,11 @@ impl App {
                         page.subtitle = sub;
                     }
                     sel(&mut page.state, page.rows.len(), 0);
+                }
+            }
+            Msg::Cover(palette) => {
+                if let Some(p) = palette {
+                    crate::theme::set_auto_palette(p);
                 }
             }
             Msg::Shows(shows) => {
@@ -1232,9 +1242,37 @@ impl App {
         }
     }
 
+    /// For the auto theme: get the colors of a new cover.
+    fn load_cover(&mut self) {
+        if crate::theme::th().name != crate::theme::ThemeName::Auto {
+            return;
+        }
+        let url = self
+            .playback
+            .as_ref()
+            .and_then(|p| p.item.as_ref())
+            .and_then(Track::cover_url)
+            .map(str::to_string);
+        if url.is_none() || url == self.cover_url {
+            return;
+        }
+        self.cover_url = url.clone();
+        self.spawn(async move {
+            let url = url.unwrap_or_default();
+            // Not worth interrupting anyone over: keep the previous colors.
+            Ok(Msg::Cover(
+                crate::theme::palette_from_cover(&url)
+                    .await
+                    .inspect_err(|e| log::warn!("cover colors: {e:#}"))
+                    .ok(),
+            ))
+        });
+    }
+
     fn cycle_theme(&mut self) {
         let next = crate::theme::th().name.next();
         crate::theme::set(next);
+        self.load_cover();
         self.info(format!(
             "Theme: {0} (add theme = \"{0}\" to your config to keep it)",
             next.label()
@@ -1261,6 +1299,7 @@ impl App {
             "repeat": pb.map(|p| p.repeat_state.as_str()).unwrap_or("off"),
             "theme": crate::theme::th().name.label(),
             "visual": self.viz_mode.label(),
+            "palette": crate::theme::auto_palette(),
         });
         let key = state.to_string();
         if self.touch_bar_state.as_deref() == Some(key.as_str()) {
@@ -1281,6 +1320,7 @@ impl App {
             None => false,
         };
         self.analyzer.update(bands, has_audio);
+        crate::theme::tick(self.analyzer.pulse);
         if let Some((_, _, at)) = &self.status
             && at.elapsed() > Duration::from_secs(5)
         {

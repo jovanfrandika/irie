@@ -106,6 +106,7 @@ pub struct Album {
     pub total_tracks: Option<u32>,
     pub album_type: Option<String>,
     pub label: Option<String>,
+    pub images: Vec<Image>,
 }
 
 impl Album {
@@ -129,6 +130,13 @@ pub fn uri_id(uri: &str) -> &str {
     uri.rsplit(':').next().unwrap_or(uri)
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Image {
+    pub url: String,
+    pub width: Option<u32>,
+}
+
 /// A track or a podcast episode.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -146,6 +154,7 @@ pub struct Track {
     pub description: Option<String>,
     pub release_date: Option<String>,
     pub resume_point: Option<ResumePoint>,
+    pub images: Vec<Image>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -169,6 +178,19 @@ pub struct Show {
 impl Track {
     pub fn is_episode(&self) -> bool {
         self.show.is_some() || self.uri.starts_with("spotify:episode:")
+    }
+
+    /// The smallest cover image: plenty for picking colors.
+    pub fn cover_url(&self) -> Option<&str> {
+        let images = match &self.album {
+            Some(a) if !a.images.is_empty() => &a.images,
+            _ => &self.images,
+        };
+        images
+            .iter()
+            .min_by_key(|i| i.width.unwrap_or(u32::MAX))
+            .map(|i| i.url.as_str())
+            .filter(|u| u.starts_with("https://"))
     }
 
     /// Where to pick an episode up again (0 for new or finished ones).

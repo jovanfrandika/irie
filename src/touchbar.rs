@@ -434,6 +434,9 @@ impl TouchBar {
         let s = |k: &str| state.get(k).and_then(|v| v.as_str()).unwrap_or_default();
         if let Ok(theme) = serde_json::from_value::<ThemeName>(state["theme"].clone()) {
             crate::theme::set(theme);
+            if let Ok(p) = serde_json::from_value(state["palette"].clone()) {
+                crate::theme::set_auto_palette(p);
+            }
         }
         let mode = match s("visual") {
             "mirror" => Mode::Mirror,
@@ -481,6 +484,7 @@ impl TouchBar {
         self.analyzer.sample_rate = self.tap.rate();
         let has_audio = self.tap.snapshot(&mut self.analyzer.samples[..FFT_SIZE]);
         self.analyzer.update(BANDS, has_audio);
+        crate::theme::tick(self.analyzer.pulse);
         *self.viz.ivars().levels.borrow_mut() = self.analyzer.bands.clone();
         if self.viz.ivars().mode.get() == Mode::Wave {
             let s = &self.analyzer.samples;

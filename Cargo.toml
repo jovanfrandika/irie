@@ -23,6 +23,7 @@ anyhow = "1"
 directories = "6.0.0"
 rustfft = "6.4.1"
 quick-xml = "0.38"
+jpeg-decoder = { version = "0.3", default-features = false }
 unicode-width = "0.2"
 futures = "0.3"
 log = "0.4"

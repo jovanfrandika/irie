@@ -1490,7 +1490,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            crate::theme::set(crate::theme::ThemeName::ALL[n % 4]);
+            crate::theme::set(crate::theme::ThemeName::ALL[n * 2 % 9]);
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             for tab in Tab::ALL {
                 app.tab = tab;

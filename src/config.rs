@@ -27,7 +27,7 @@ pub struct Config {
     pub player_url: String,
     /// Show synth keys and a visualizer on the MacBook Touch Bar (macOS).
     pub touch_bar: bool,
-    /// Color theme: "dark", "light", "halftone-dark" or "halftone-light".
+    /// Color theme: see `ThemeName` ("dark", "ocean", "auto", ...).
     pub theme: crate::theme::ThemeName,
 }
 

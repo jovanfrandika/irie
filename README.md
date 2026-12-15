@@ -7,7 +7,7 @@ read time-synced lyrics and check your profile and stats without leaving the
 terminal.
 
 ```
- irie    1 Now Playing │ 2 Library │ 3 Search │ 4 Queue │ 5 Profile                ♪ irie
+ irie    1 Now Playing │ 2 Library │ 3 Search │ 4 Queue │ 5 Profile │ 6 Podcasts   ♪ irie
 ╭ Now Playing · spectrum ───────────────────────────────────────────────────────────────╮
 │                                  Three Little Birds                                   │
 │                                Bob Marley & The Wailers                               │
@@ -33,6 +33,10 @@ terminal.
 - **Lyrics**: press `L` for time-synced lyrics that follow the song, from
   [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
   track's title, artist, album and length are sent to look them up.
+- **Podcasts**: the shows you follow, with release dates, progress and resume.
+  Now Playing shows an episode's transcript if the podcast publishes one in
+  its feed, following the audio when it's timed, or the episode notes if not.
+  To find the feed, irie sends the show's name to Apple's podcast directory.
 - **Touch Bar** (MacBook Pro with a Touch Bar): previous, play/pause, stop,
   next and repeat buttons, `T` and `V` buttons to switch the theme and the
   visualizer style, and a visualizer strip that moves with the music in the
@@ -47,7 +51,8 @@ terminal.
 - **Queue**: see what's up next and add tracks from anywhere with `a`.
 - **Profile**: your account, library counts, top artists and top tracks
   (4 weeks / 6 months / all time) and recently played.
-- **Themes**: dark, light and two monochrome "halftone" looks (`T`).
+- **Themes**: eight fixed ones, and `auto`, which follows the cover art and
+  the beat (`T`).
 - **CLI**: one-off commands for scripts and status bars (see below).
 
 irie only uses Spotify's public Web API and Web Playback SDK.
@@ -118,7 +123,7 @@ irie logout
 
 | Key | Action |
 | --- | --- |
-| `1`–`5`, `tab` | switch view |
+| `1`–`6`, `tab` | switch view |
 | `space` | play / pause |
 | `n` / `p` | next / previous |
 | `←` `→` (or `,` `.`) | seek 10 s |
@@ -127,7 +132,7 @@ irie logout
 | `d` | choose playback device |
 | `v` | cycle visualizer style |
 | `T` | cycle color theme |
-| `L` | show lyrics instead of the visualizer |
+| `L` | switch between the visualizer and lyrics / transcript |
 | `/` | search |
 | `j` `k` `↑` `↓` `g` `G` | move in lists |
 | `enter` | play / open |
@@ -175,6 +180,14 @@ Set `theme` in the config, or press `T` to try them while irie runs:
 | `light` | dark text on an off-white background |
 | `halftone-dark` | monochrome ink on your terminal's background; the visualizer is shaded with dot patterns |
 | `halftone-light` | black ink on newsprint-colored paper, with the same dot shading |
+| `ember` | warm orange on dark brown |
+| `ocean` | cyan on deep blue |
+| `forest` | leaf green on dark moss |
+| `sakura` | deep pink on pale blossom (light) |
+| `auto` | colors from the current cover art; accents lift gently on the beat |
+
+`auto` feels the beat from the same audio as the visualizer, so on macOS and
+only while irie is the playing device. Elsewhere it still follows the cover.
 
 ## How playback works
 
@@ -192,6 +205,9 @@ when irie exits.
   and nothing is recorded or sent anywhere. If you dismissed the prompt, allow
   irie under System Settings → Privacy & Security → Screen & System Audio
   Recording → System Audio Recording Only.
+- **Podcast transcripts**: Spotify's API has none, and many podcasts don't
+  publish one. Ads that Spotify or the host inserts can shift the timing.
+- **Audiobooks**: not supported yet; Spotify limits playback by region.
 - **Jam**: Spotify has no public API for Jams, so irie doesn't support them.
   Start a Jam from the Spotify app; its queue shows up in irie.
 - **Linux**: Linux's web views can't play Spotify's protected audio, so there
@@ -212,7 +228,7 @@ cargo clippy --all-targets -- -D warnings
 Code map: `webplayer.rs` / `webhost.rs` (the web player and its helper) ·
 `capture.rs` (Core Audio tap) · `tap.rs` + `visualizer.rs` (audio buffer, FFT) ·
 `api.rs` (Web API) · `app.rs` (state + input) · `ui.rs` (rendering) ·
-`auth.rs` / `oauth.rs` (login) · `lyrics.rs` · `touchbar.rs` · `theme.rs`.
+`auth.rs` / `oauth.rs` (login) · `lyrics.rs` · `transcript.rs` · `touchbar.rs` · `theme.rs`.
 
 ## License
 

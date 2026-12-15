@@ -44,6 +44,10 @@ pub struct Analyzer {
     pub peaks: Vec<f32>,
     /// Smoothed RMS loudness in 0..=1.
     pub level: f32,
+    /// 1 on a beat, falling back to 0 (from the low end of the signal).
+    pub pulse: f32,
+    bass_avg: f32,
+    since_beat: u32,
     pub active: bool,
     /// Sample rate of `samples`, in Hz.
     pub sample_rate: f32,
@@ -65,6 +69,9 @@ impl Default for Analyzer {
             bands: Vec::new(),
             peaks: Vec::new(),
             level: 0.0,
+            pulse: 0.0,
+            bass_avg: 0.0,
+            since_beat: 0,
             active: false,
             sample_rate: SAMPLE_RATE,
         }
@@ -72,6 +79,36 @@ impl Default for Analyzer {
 }
 
 impl Analyzer {
+    /// A beat is a jump in bass energy over its recent average, at most about
+    /// four a second.
+    fn detect_beat(&mut self) {
+        let frame = (self.sample_rate / 30.0) as usize;
+        let start = self.samples.len().saturating_sub(frame * 2);
+        // One-pole low-pass at ~150 Hz; the first half warms it up.
+        let k = 1.0 - (-std::f32::consts::TAU * 150.0 / self.sample_rate).exp();
+        let (mut low, mut energy, mut n) = (0.0f32, 0.0f32, 0u32);
+        for (i, s) in self.samples[start..].iter().enumerate() {
+            low += (s - low) * k;
+            if i >= frame {
+                energy += low * low;
+                n += 1;
+            }
+        }
+        let bass = (energy / n.max(1) as f32).sqrt();
+        self.since_beat += 1;
+        if self.bass_avg == 0.0 {
+            // Starting to play is not a beat.
+            self.bass_avg = bass;
+        }
+        if bass > 0.01 && bass > self.bass_avg * 1.4 && self.since_beat >= 8 {
+            self.pulse = 1.0;
+            self.since_beat = 0;
+        } else {
+            self.pulse *= 0.88;
+        }
+        self.bass_avg += (bass - self.bass_avg) * 0.06;
+    }
+
     /// Recompute `n` bands. Call once per frame after filling `self.samples`
     /// (or with `has_audio == false` to let everything fall to zero).
     pub fn update(&mut self, n: usize, has_audio: bool) {
@@ -113,7 +150,10 @@ impl Analyzer {
             }
             let rms = (self.samples.iter().map(|s| s * s).sum::<f32>() / FFT_SIZE as f32).sqrt();
             self.level += ((rms * 3.0).min(1.0) - self.level) * 0.3;
+            self.detect_beat();
         } else {
+            self.pulse *= 0.85;
+            self.bass_avg = 0.0;
             self.samples.fill(0.0);
             self.level *= 0.85;
         }
@@ -175,5 +215,33 @@ mod tests {
             a.update(8, false);
         }
         assert!(a.bands.iter().all(|&b| b == 0.0));
+    }
+
+    #[test]
+    fn finds_beats_in_a_kick_pattern_only() {
+        let count = |kicks: bool| {
+            let mut a = Analyzer::default();
+            let (rate, hop) = (a.sample_rate, (a.sample_rate / 30.0) as usize);
+            // 120 bpm for 10 s: a 60 Hz thump every half second over a steady tone.
+            let signal: Vec<f32> = (0..(rate * 10.0) as usize)
+                .map(|i| {
+                    let t = i as f32 / rate;
+                    let tone = 0.05 * (std::f32::consts::TAU * 440.0 * t).sin();
+                    let k = t % 0.5;
+                    let thump = 0.6 * (-k * 18.0).exp() * (std::f32::consts::TAU * 60.0 * k).sin();
+                    tone + if kicks { thump } else { 0.0 }
+                })
+                .collect();
+            let mut beats = 0;
+            for end in (FFT_SIZE..signal.len()).step_by(hop) {
+                a.samples.copy_from_slice(&signal[end - FFT_SIZE..end]);
+                a.update(16, true);
+                beats += (a.pulse == 1.0) as u32;
+            }
+            beats
+        };
+        let beats = count(true);
+        assert!((17..=21).contains(&beats), "20 kicks, found {beats}");
+        assert_eq!(count(false), 0);
     }
 }
