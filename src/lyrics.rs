@@ -14,6 +14,8 @@ pub enum Lyrics {
     /// Lines with their start time in milliseconds, sorted.
     Synced(Vec<(u64, String)>),
     Plain(Vec<String>),
+    /// A podcast episode's notes, when it has no published transcript.
+    Notes(Vec<String>),
     Instrumental,
     NotFound,
 }
@@ -90,7 +92,7 @@ pub fn current_line(lines: &[(u64, String)], pos_ms: u64) -> Option<usize> {
     }
 }
 
-fn client() -> reqwest::Client {
+pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .user_agent(concat!(
@@ -104,7 +106,10 @@ fn client() -> reqwest::Client {
 
 /// Look up lyrics for a track: exact match first, then a search.
 pub async fn fetch(track: &Track) -> Result<Lyrics> {
-    if track.show.is_some() || track.is_local {
+    if track.is_episode() {
+        return crate::transcript::fetch(track).await;
+    }
+    if track.is_local {
         return Ok(Lyrics::NotFound);
     }
     let artist = track

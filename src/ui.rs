@@ -84,6 +84,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let cur = current_uri(app);
     let tab = app.tab;
     if tab != Tab::Library
+        && tab != Tab::Podcasts
         && let Some(page) = app.pages.get_mut(&tab).and_then(|v| v.last_mut())
     {
         draw_page(f, page, cur.as_deref(), body);
@@ -98,6 +99,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Search => draw_search(f, app, body),
         Tab::Queue => draw_queue(f, app, body),
         Tab::Profile => draw_profile(f, app, body),
+        Tab::Podcasts => draw_podcasts(f, app, body),
     }
     draw_player(f, app, player);
     draw_footer(f, app, footer);
@@ -188,7 +190,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
-    let mode = if app.show_lyrics {
+    let text = app.showing_text();
+    let mode = if text && app.playing_episode() {
+        "podcast"
+    } else if text {
         "lyrics"
     } else {
         app.viz_mode.label()
@@ -214,6 +219,7 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                         .and_then(|a| a.release_date.as_deref())
                         .map(|d| &d[..d.len().min(4)]);
                     match year {
+                        _ if t.is_episode() => t.release_date.clone().unwrap_or_default(),
                         Some(y) if !y.is_empty() => format!("{album} · {y}"),
                         _ => album.to_string(),
                     }
@@ -227,14 +233,14 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                 Style::new().fg(th().strong).bold(),
             )),
             Line::from(Span::styled(
-                "Pick something from Library (2) or Search (/).",
+                "Pick something from Library (2), Podcasts (6) or Search (/).",
                 Style::new().fg(th().dim),
             )),
         ],
     };
     f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), info);
 
-    if app.show_lyrics {
+    if text {
         draw_lyrics(f, app, viz);
         return;
     }
@@ -316,97 +322,176 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Lyrics for the current track, following the song when they're time-synced.
+/// Break text into lines of at most `width` columns, at spaces where possible.
+/// Scripts without spaces (Japanese, Chinese) break anywhere.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = Vec::new();
+    let (mut line, mut cols) = (String::new(), 0);
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if cols + w > width && !line.is_empty() {
+            if c == ' ' {
+                out.push(std::mem::take(&mut line));
+                cols = 0;
+                continue;
+            }
+            let rest = match line.rfind(' ') {
+                Some(i) => line.split_off(i + 1),
+                None => String::new(),
+            };
+            out.push(std::mem::replace(&mut line, rest).trim_end().to_string());
+            cols = line.chars().map(|c| c.width().unwrap_or(0)).sum();
+        }
+        line.push(c);
+        cols += w;
+    }
+    out.push(line);
+    out
+}
+
+/// The words for what's playing: lyrics, or a podcast's transcript or notes.
+/// Follows the audio when they're time-synced.
 fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
     use crate::lyrics::{Lyrics, current_line};
-    let centered = |lines: Vec<Line<'static>>| {
-        Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: true })
-    };
     let note = |text: &str| {
-        centered(vec![
+        Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(text.to_string(), Style::new().fg(th().dim))),
         ])
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true })
     };
     let Some(track) = app.playback.as_ref().and_then(|p| p.item.as_ref()) else {
         return f.render_widget(note("Play something to see its lyrics."), area);
     };
+    let episode = track.is_episode();
+    let looking = if episode {
+        "Looking for a transcript…"
+    } else {
+        "Looking up lyrics…"
+    };
     let lyrics = match app.lyrics.get(&track.uri) {
         Some(Some(l)) => l,
-        Some(None) => return f.render_widget(note("Looking up lyrics…"), area),
         None if app.lyrics_failed_for(&track.uri) => {
             return f.render_widget(
                 note("Couldn't reach the lyrics service. Press L twice to retry."),
                 area,
             );
         }
-        None => return f.render_widget(note("Looking up lyrics…"), area),
+        _ => return f.render_widget(note(looking), area),
     };
-    let h = area.height as usize;
-    match lyrics {
+    // Comfortable reading width for prose; the last row is for the credit.
+    let width = area.width.min(if episode { 84 } else { u16::MAX }).max(1);
+    let [text_area, credit] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let column = Rect {
+        x: text_area.x + (text_area.width - width) / 2,
+        width,
+        ..text_area
+    };
+    let align = if episode {
+        Alignment::Left
+    } else {
+        Alignment::Center
+    };
+    let h = column.height as usize;
+    let plain = |lines: &[String]| -> Vec<Line<'static>> {
+        lines
+            .iter()
+            .flat_map(|l| wrap_text(l, width as usize))
+            .map(|l| Line::from(Span::styled(l, Style::new().fg(th().fg))))
+            .collect()
+    };
+    let source = match lyrics {
         Lyrics::Synced(lines) => {
-            let pos = app.progress_ms();
-            let cur = current_line(lines, pos);
-            // Keep the current line a third of the way down.
-            let anchor = h / 3;
-            let start = cur.unwrap_or(0).saturating_sub(anchor);
+            let cur = current_line(lines, app.progress_ms());
+            // Only the lines around the current one can be on screen.
+            let first = cur.unwrap_or(0).saturating_sub(h);
             let mut out: Vec<Line> = Vec::new();
-            if cur.is_none() && start == 0 {
-                out.push(Line::from(Span::styled("♪", Style::new().fg(th().dim))));
-            }
-            for (i, (_, text)) in lines.iter().enumerate().skip(start).take(h) {
-                let text = if text.is_empty() {
-                    "♪".to_string()
-                } else {
-                    text.clone()
-                };
+            let mut cur_row = 0;
+            for (i, (_, text)) in lines.iter().enumerate().skip(first).take(h * 2 + 1) {
                 let style = match cur {
                     Some(c) if i == c => Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
                     Some(c) if i < c => Style::new().fg(th().dim),
                     _ => Style::new().fg(th().fg),
                 };
-                out.push(Line::from(Span::styled(text, style)));
+                if cur == Some(i) {
+                    cur_row = out.len();
+                }
+                let text = if text.is_empty() { "♪" } else { text };
+                out.extend(
+                    wrap_text(text, width as usize)
+                        .into_iter()
+                        .map(|l| Line::from(Span::styled(l, style))),
+                );
             }
-            f.render_widget(Paragraph::new(out).alignment(Alignment::Center), area);
+            // Keep the current line a third of the way down.
+            let top = cur_row.saturating_sub(h / 3) as u16;
+            f.render_widget(
+                Paragraph::new(out).alignment(align).scroll((top, 0)),
+                column,
+            );
+            if episode {
+                "transcript: from the podcast"
+            } else {
+                "lyrics: lrclib.net"
+            }
         }
         Lyrics::Plain(lines) => {
             let mut out = vec![Line::from(Span::styled(
                 "(not time-synced)",
                 Style::new().fg(th().dim),
             ))];
-            out.extend(
-                lines
-                    .iter()
-                    .map(|l| Line::from(Span::styled(l.clone(), Style::new().fg(th().fg)))),
-            );
-            // Scroll through plain lyrics in proportion to the song's progress.
+            out.extend(plain(lines));
+            // Scroll in proportion to progress; the arrow keys nudge it.
             let dur = track.duration_ms.max(1);
             let total = out.len().saturating_sub(h) as u64;
-            let offset = (app.progress_ms().min(dur) * total / dur) as u16;
+            let follow = app.progress_ms().min(dur) * total / dur;
+            let top = (follow + app.text_scroll as u64).min(total) as u16;
             f.render_widget(
-                Paragraph::new(out)
-                    .alignment(Alignment::Center)
-                    .scroll((offset, 0)),
-                area,
+                Paragraph::new(out).alignment(align).scroll((top, 0)),
+                column,
             );
+            if episode {
+                "transcript: from the podcast"
+            } else {
+                "lyrics: lrclib.net"
+            }
         }
-        Lyrics::Instrumental => f.render_widget(note("♪ Instrumental"), area),
-        Lyrics::NotFound => f.render_widget(note("No lyrics found for this track."), area),
-    }
-    let credit = Rect {
-        y: area.bottom().saturating_sub(1),
-        height: 1.min(area.height),
-        ..area
+        Lyrics::Notes(lines) => {
+            let mut out = vec![
+                Line::from(Span::styled(
+                    "No published transcript. Episode notes (↑ ↓ to scroll):",
+                    Style::new().fg(th().dim),
+                )),
+                Line::from(""),
+            ];
+            out.extend(plain(lines));
+            let top = app.text_scroll.min(out.len().saturating_sub(h) as u16);
+            f.render_widget(
+                Paragraph::new(out).alignment(align).scroll((top, 0)),
+                column,
+            );
+            "notes: Spotify"
+        }
+        Lyrics::Instrumental => {
+            f.render_widget(note("♪ Instrumental"), column);
+            "lyrics: lrclib.net"
+        }
+        Lyrics::NotFound if episode => {
+            f.render_widget(note("No transcript or notes for this episode."), column);
+            ""
+        }
+        Lyrics::NotFound => {
+            f.render_widget(note("No lyrics found for this track."), column);
+            "lyrics: lrclib.net"
+        }
     };
     if area.height > 4 {
         f.render_widget(
-            Line::from(Span::styled(
-                "lyrics: lrclib.net",
-                Style::new().fg(th().faint),
-            ))
-            .alignment(Alignment::Right),
+            Line::from(Span::styled(source, Style::new().fg(th().faint)))
+                .alignment(Alignment::Right),
             credit,
         );
     }
@@ -599,6 +684,54 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+fn draw_podcasts(f: &mut Frame, app: &mut App, area: Rect) {
+    let [left, right] =
+        Layout::horizontal([Constraint::Percentage(32), Constraint::Min(20)]).areas(area);
+    let focus_left = app.page().is_none();
+    let shows = app.shows.as_deref().unwrap_or_default();
+    let mut lb = block(format!("Podcasts ({})", shows.len()));
+    if focus_left {
+        lb = lb.border_style(Style::new().fg(th().accent));
+    }
+    if shows.is_empty() {
+        let text = if app.shows.is_none() {
+            " Loading…"
+        } else {
+            " No podcasts yet. Follow some in Spotify, or find one with /."
+        };
+        let p = Paragraph::new(text).fg(th().dim).wrap(Wrap { trim: false });
+        f.render_widget(p.block(lb), left);
+    } else {
+        let rows = shows.iter().map(|s| {
+            Row::new(vec![Line::from(vec![
+                Span::styled(s.name.clone(), Style::new().fg(th().fg)),
+                Span::styled(format!("  {}", s.publisher), Style::new().fg(th().dim)),
+            ])])
+        });
+        let t = Table::new(rows, [Constraint::Min(5)])
+            .block(lb)
+            .row_highlight_style(highlight());
+        f.render_stateful_widget(t, left, &mut app.shows_state);
+    }
+
+    let cur = current_uri(app);
+    match app.pages.get_mut(&Tab::Podcasts).and_then(|v| v.last_mut()) {
+        Some(page) => draw_page(f, page, cur.as_deref(), right),
+        None => {
+            let hint = |s: &'static str| Line::from(Span::styled(s, Style::new().fg(th().dim)));
+            let p = Paragraph::new(vec![
+                Line::from(""),
+                hint("Enter  open podcast"),
+                hint("R      refresh"),
+                hint("/      find new podcasts"),
+            ])
+            .alignment(Alignment::Center)
+            .block(block("Episodes"));
+            f.render_widget(p, right);
+        }
+    }
+}
+
 /// A playlist, album or artist page.
 fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) {
     let outer = block(page.kind.label().to_lowercase()).border_style(Style::new().fg(th().accent));
@@ -641,6 +774,7 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         Item::Track(t) => {
             n += 1;
             let playing = current == Some(t.uri.as_str());
+            let show_page = page.kind == PageKind::Show;
             let num = if playing {
                 Span::styled("♪", Style::new().fg(th().accent))
             } else {
@@ -653,8 +787,22 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
                 } else {
                     Style::new().fg(th().fg)
                 }),
-                Cell::from(t.artist_line()).style(Style::new().fg(th().muted)),
-                Cell::from(if artist_page || page.kind != PageKind::Album {
+                Cell::from(if show_page {
+                    t.release_date.clone().unwrap_or_default()
+                } else {
+                    t.artist_line()
+                })
+                .style(Style::new().fg(th().muted)),
+                Cell::from(if show_page {
+                    match &t.resume_point {
+                        Some(r) if r.fully_played => "played".to_string(),
+                        _ if t.resume_ms() > 0 => format!(
+                            "{} left",
+                            fmt_ms(t.duration_ms.saturating_sub(t.resume_ms()))
+                        ),
+                        _ => String::new(),
+                    }
+                } else if artist_page || page.kind != PageKind::Album {
                     t.album_name().to_string()
                 } else {
                     String::new()
@@ -690,6 +838,8 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
             "Album / year",
             "",
         ]
+    } else if page.kind == PageKind::Show {
+        vec!["#", "Episode", "Released", "Progress", "Time"]
     } else {
         vec![
             "#",
@@ -703,19 +853,28 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
             "Time",
         ]
     };
-    let t = Table::new(
-        rows,
+    // Episode titles are long; their other columns are short and fixed.
+    let widths = if page.kind == PageKind::Show {
+        [
+            Constraint::Length(4),
+            Constraint::Min(8),
+            Constraint::Length(10),
+            Constraint::Length(13),
+            Constraint::Length(7),
+        ]
+    } else {
         [
             Constraint::Length(4),
             Constraint::Percentage(40),
             Constraint::Percentage(28),
             Constraint::Percentage(32),
             Constraint::Length(7),
-        ],
-    )
-    .header(Row::new(header).style(Style::new().fg(th().dim).add_modifier(Modifier::ITALIC)))
-    .row_highlight_style(highlight())
-    .column_spacing(1);
+        ]
+    };
+    let t = Table::new(rows, widths)
+        .header(Row::new(header).style(Style::new().fg(th().dim).add_modifier(Modifier::ITALIC)))
+        .row_highlight_style(highlight())
+        .column_spacing(1);
     f.render_stateful_widget(t, body, &mut page.state);
 }
 
@@ -753,7 +912,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.search_results.iter().map(|it| {
         let (kind, color, name, sub, extra) = match it {
             Item::Track(t) => (
-                "track",
+                if t.is_episode() { "episode" } else { "track" },
                 th().accent,
                 t.name.clone(),
                 t.artist_line(),
@@ -794,6 +953,13 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
                     .map(|o| o.name().to_string())
                     .unwrap_or_default(),
                 format!("{} tracks", p.total()),
+            ),
+            Item::Show(s) => (
+                "podcast",
+                th().gold,
+                s.name.clone(),
+                s.publisher.clone(),
+                format!("{} eps", s.total_episodes),
             ),
             Item::Liked => ("", th().dim, String::new(), String::new(), String::new()),
         };
@@ -1081,9 +1247,23 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("←/→", "seek"),
             ("+/-", "vol"),
             ("v", "visual"),
-            ("L", "lyrics"),
+            (
+                "L",
+                if app.playing_episode() {
+                    "transcript"
+                } else {
+                    "lyrics"
+                },
+            ),
             ("d", "devices"),
         ],
+        Tab::Podcasts if app.page().is_some() => &[
+            ("enter", "play/resume"),
+            ("P", "play latest"),
+            ("a", "queue"),
+            ("esc", "back"),
+        ],
+        Tab::Podcasts => &[("enter", "open"), ("R", "refresh"), ("/", "find")],
         _ if app.page().is_some() => &[
             ("enter", "play/open"),
             ("P", "play all"),
@@ -1113,7 +1293,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 fn draw_help(f: &mut Frame) {
     let rows = [
         ("Global", ""),
-        ("1-5 / tab", "switch view"),
+        ("1-6 / tab", "switch view"),
         ("space", "play / pause"),
         ("n / p", "next / previous track"),
         ("← → , .", "seek 10s"),
@@ -1121,7 +1301,7 @@ fn draw_help(f: &mut Frame) {
         ("s / r", "shuffle / repeat"),
         ("d", "pick a playback device"),
         ("v", "cycle visualizer style"),
-        ("L", "show lyrics"),
+        ("L", "show lyrics / transcript"),
         ("T", "cycle color theme"),
         ("/", "search"),
         ("q / ctrl-c", "quit"),
@@ -1162,6 +1342,112 @@ mod tests {
     use crate::app::Msg;
     use ratatui::{Terminal, backend::TestBackend};
     use std::sync::Arc;
+
+    #[test]
+    fn wraps_words_and_japanese() {
+        assert_eq!(
+            wrap_text("the quick brown fox", 10),
+            ["the quick", "brown fox"]
+        );
+        assert_eq!(wrap_text("日本語の勉強", 6), ["日本語", "の勉強"]);
+        assert_eq!(wrap_text("", 10), [""]);
+        assert_eq!(wrap_text("abcdefgh", 3), ["abc", "def", "gh"]);
+    }
+
+    #[tokio::test]
+    async fn podcasts_open_resume_and_show_transcripts() {
+        use crate::api::{Named, ResumePoint, Show};
+        use crate::lyrics::Lyrics;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let ep = Track {
+            name: "Tea in Japanese".into(),
+            uri: "spotify:episode:1".into(),
+            duration_ms: 600_000,
+            show: Some(Named {
+                name: "Tea Talk".into(),
+                uri: "spotify:show:1".into(),
+            }),
+            release_date: Some("2026-12-01".into()),
+            resume_point: Some(ResumePoint {
+                fully_played: false,
+                resume_position_ms: 60_000,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(ep.resume_ms(), 60_000);
+        app.on_msg(Msg::Shows(vec![Show {
+            id: "1".into(),
+            name: "Tea Talk".into(),
+            uri: "spotify:show:1".into(),
+            publisher: "Ann".into(),
+            total_episodes: 12,
+        }]));
+        app.tab = Tab::Podcasts;
+        app.pages.entry(Tab::Podcasts).or_default().push(Page {
+            kind: PageKind::Show,
+            key: "spotify:show:1".into(),
+            title: "Tea Talk".into(),
+            subtitle: "Ann".into(),
+            rows: vec![Item::Track(ep.clone())],
+            state: TableState::default().with_selected(Some(0)),
+            loading: false,
+        });
+        let screen = |app: &mut App, w, h| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let text: String = (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect();
+            if std::env::var_os("IRIE_DUMP").is_some() {
+                println!("{text}");
+            }
+            text
+        };
+        let s = screen(&mut app, 120, 20);
+        assert!(
+            s.contains("Podcasts (1)") && s.contains("2026-12-01") && s.contains("9:00 left"),
+            "{s}"
+        );
+        screen(&mut app, 24, 9);
+
+        // Playing the episode shows its transcript without pressing anything.
+        app.on_msg(Msg::Playback(Some(PlaybackState {
+            is_playing: false,
+            progress_ms: Some(65_000),
+            item: Some(ep.clone()),
+            ..Default::default()
+        })));
+        app.lyrics.insert(
+            ep.uri.clone(),
+            Some(Lyrics::Synced(vec![
+                (0, "Welcome to the show.".into()),
+                (64_000, "Green tea is called ryokucha.".into()),
+                (70_000, "Let's begin.".into()),
+            ])),
+        );
+        app.tab = Tab::Now;
+        assert!(app.showing_text());
+        let s = screen(&mut app, 100, 24);
+        assert!(
+            s.contains("Green tea is called ryokucha.") && s.contains("from the podcast"),
+            "{s}"
+        );
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('L'),
+            KeyModifiers::NONE,
+        )));
+        assert!(!app.showing_text(), "L switches to the visualizer");
+        assert!(!app.show_lyrics, "songs keep their own setting");
+    }
 
     #[tokio::test]
     async fn renders_every_view_at_several_sizes() {
@@ -1345,6 +1631,9 @@ mod tests {
             ));
             for l in [
                 Some(synced),
+                Some(Lyrics::Notes(
+                    vec!["notes are long enough to wrap at small sizes".into(); 40],
+                )),
                 Some(Lyrics::Plain(vec!["one".into(); 80])),
                 Some(Lyrics::NotFound),
                 Some(Lyrics::Instrumental),

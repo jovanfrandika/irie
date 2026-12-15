@@ -11,6 +11,7 @@ mod tap;
 mod theme;
 #[cfg(target_os = "macos")]
 mod touchbar;
+mod transcript;
 mod ui;
 mod visualizer;
 #[cfg(any(target_os = "macos", target_os = "windows"))]

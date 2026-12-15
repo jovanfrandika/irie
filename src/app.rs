@@ -1,7 +1,7 @@
 //! TUI application state, input handling and background work.
 
 use crate::api::{
-    Album, Api, Artist, Device, PlaybackState, Playlist, Queue, TimeRange, Track, User,
+    Album, Api, Artist, Device, PlaybackState, Playlist, Queue, Show, TimeRange, Track, User,
 };
 use crate::visualizer::{self, Analyzer, FFT_SIZE};
 use crate::webplayer::{SpeakerEvent, WebSpeaker};
@@ -19,15 +19,17 @@ pub enum Tab {
     Search,
     Queue,
     Profile,
+    Podcasts,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Now,
         Tab::Library,
         Tab::Search,
         Tab::Queue,
         Tab::Profile,
+        Tab::Podcasts,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl Tab {
             Tab::Search => "Search",
             Tab::Queue => "Queue",
             Tab::Profile => "Profile",
+            Tab::Podcasts => "Podcasts",
         }
     }
     fn index(self) -> usize {
@@ -50,6 +53,7 @@ pub enum Item {
     Track(Track),
     Album(Album),
     Artist(Artist),
+    Show(Show),
 }
 
 /// How to start playback from a track list.
@@ -67,6 +71,7 @@ pub enum PageKind {
     Playlist,
     Album,
     Artist,
+    Show,
 }
 
 impl PageKind {
@@ -75,6 +80,7 @@ impl PageKind {
             PageKind::Liked | PageKind::Playlist => "PLAYLIST",
             PageKind::Album => "ALBUM",
             PageKind::Artist => "ARTIST",
+            PageKind::Show => "PODCAST",
         }
     }
 }
@@ -132,6 +138,7 @@ pub enum Msg {
         subtitle: Option<String>,
         rows: Vec<Item>,
     },
+    Shows(Vec<Show>),
     Search(Vec<Item>),
     Queue(Queue),
     Top {
@@ -177,6 +184,11 @@ pub struct App {
     pub library_state: TableState,
     pub pages: std::collections::HashMap<Tab, Vec<Page>>,
 
+    /// Podcasts you follow; `None` until they load.
+    pub shows: Option<Vec<Show>>,
+    pub shows_state: TableState,
+    shows_requested: bool,
+
     pub search_input: String,
     pub search_editing: bool,
     pub search_results: Vec<Item>,
@@ -204,6 +216,10 @@ pub struct App {
     touch_bar_state: Option<String>,
     /// Show lyrics instead of the visualizer on Now Playing.
     pub show_lyrics: bool,
+    /// Show the transcript instead of the visualizer during podcasts.
+    pub show_transcript: bool,
+    /// Scroll position in text that does not follow the audio (notes).
+    pub text_scroll: u16,
     /// Last track whose lookup failed (not retried until it changes or L).
     lyrics_failed: Option<String>,
     /// Lyrics per track URI; `None` while loading or after a failed lookup.
@@ -249,6 +265,9 @@ impl App {
             library: vec![Item::Liked],
             library_state: TableState::default().with_selected(Some(0)),
             pages: Default::default(),
+            shows: None,
+            shows_state: TableState::default(),
+            shows_requested: false,
             search_input: String::new(),
             search_editing: false,
             search_results: vec![],
@@ -270,6 +289,8 @@ impl App {
             capture_problem: None,
             touch_bar_state: None,
             show_lyrics: false,
+            show_transcript: true,
+            text_scroll: 0,
             lyrics_failed: None,
             lyrics: Default::default(),
         }
@@ -339,13 +360,81 @@ impl App {
         }
     }
 
+    pub fn playing_episode(&self) -> bool {
+        self.playback
+            .as_ref()
+            .and_then(|p| p.item.as_ref())
+            .is_some_and(Track::is_episode)
+    }
+
+    /// Now Playing shows words (lyrics, or a podcast's transcript or notes)
+    /// rather than the visualizer.
+    pub fn showing_text(&self) -> bool {
+        if self.playing_episode() {
+            self.show_transcript
+        } else {
+            self.show_lyrics
+        }
+    }
+
+    fn load_shows(&mut self) {
+        self.shows_requested = true;
+        let api = self.api.clone();
+        self.spawn(async move { Ok(Msg::Shows(api.shows().await?)) });
+    }
+
+    fn play_episode(&mut self, t: &Track) {
+        let dev = self.target_device();
+        let api = self.api.clone();
+        let (uri, from) = (t.uri.clone(), t.resume_ms());
+        self.info(if from > 0 {
+            format!("Resuming {} at {}", t.name, crate::api::fmt_ms(from))
+        } else {
+            format!("Playing {}", t.name)
+        });
+        self.command("play", async move {
+            api.play_episode(dev.as_deref(), &uri, from).await
+        });
+    }
+
+    fn open_show(&mut self, s: Show) {
+        if s.uri.is_empty() {
+            return;
+        }
+        let mut sub = vec![s.publisher.clone()];
+        if s.total_episodes > 0 {
+            sub.push(format!("{} episodes", s.total_episodes));
+        }
+        sub.retain(|x| !x.is_empty());
+        self.push_page(Page::new(
+            PageKind::Show,
+            s.uri.clone(),
+            s.name.clone(),
+            sub.join(" · "),
+        ));
+        let api = self.api.clone();
+        self.spawn(async move {
+            let rows = api
+                .episodes(&s)
+                .await?
+                .into_iter()
+                .map(Item::Track)
+                .collect();
+            Ok(Msg::Page {
+                key: s.uri,
+                subtitle: None,
+                rows,
+            })
+        });
+    }
+
     pub fn lyrics_failed_for(&self, uri: &str) -> bool {
         self.lyrics_failed.as_deref() == Some(uri)
     }
 
     /// Fetch lyrics for the current track once, while lyrics are shown.
     fn load_lyrics(&mut self) {
-        if !self.show_lyrics {
+        if !self.showing_text() {
             return;
         }
         let Some(track) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
@@ -687,6 +776,8 @@ impl App {
             }
             Item::Album(a) => self.open_album(&a.uri, &a.name),
             Item::Artist(a) => self.open_artist(&a.uri, &a.name),
+            Item::Show(s) => self.open_show(s),
+            Item::Track(t) if t.is_episode() => self.play_episode(&t),
             Item::Track(t) => self.play_track_in_album(&t),
         }
     }
@@ -826,6 +917,14 @@ impl App {
         let Some(t) = self.focused_track() else {
             return;
         };
+        if let Some(s) = t.show.as_ref().filter(|s| !s.uri.is_empty()) {
+            return self.open_show(Show {
+                id: crate::api::uri_id(&s.uri).to_string(),
+                name: s.name.clone(),
+                uri: s.uri.clone(),
+                ..Default::default()
+            });
+        }
         match t.artists.first().filter(|a| !a.uri.is_empty()) {
             Some(a) => self.open_artist(&a.uri.clone(), &a.name.clone()),
             None => self.error("This track has no artist page"),
@@ -862,13 +961,16 @@ impl App {
                 let (kind, key, selected) = (page.kind, page.key.clone(), page.selected().cloned());
                 let tracks = page.tracks();
                 match selected {
+                    Some(Item::Track(t)) if t.is_episode() && kind == PageKind::Show => {
+                        self.play_episode(&t)
+                    }
                     Some(Item::Track(t)) => {
                         let idx = tracks.iter().position(|x| x.uri == t.uri).unwrap_or(0);
                         match kind {
                             PageKind::Playlist | PageKind::Album => {
                                 self.play_tracks(PlayCtx::Context(key), &tracks, idx)
                             }
-                            PageKind::Liked | PageKind::Artist => {
+                            PageKind::Liked | PageKind::Artist | PageKind::Show => {
                                 self.play_tracks(PlayCtx::Uris, &tracks, idx)
                             }
                         }
@@ -887,6 +989,12 @@ impl App {
                 );
                 match kind {
                     PageKind::Liked => self.play_tracks(PlayCtx::Uris, &tracks, 0),
+                    // The newest episode, not the whole back catalogue.
+                    PageKind::Show => {
+                        if let Some(t) = tracks.first() {
+                            self.play_episode(t);
+                        }
+                    }
                     _ => self.play_context(key, &title),
                 }
                 true
@@ -915,6 +1023,8 @@ impl App {
             items.extend(take(r.artists).into_iter().take(5).map(Item::Artist));
             items.extend(take(r.albums).into_iter().take(5).map(Item::Album));
             items.extend(take(r.playlists).into_iter().take(5).map(Item::Playlist));
+            items.extend(take(r.shows).into_iter().take(5).map(Item::Show));
+            items.extend(take(r.episodes).into_iter().take(5).map(Item::Track));
             Ok(Msg::Search(items))
         });
     }
@@ -978,6 +1088,14 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Playback(pb) => {
+                let uri = |p: &Option<PlaybackState>| {
+                    p.as_ref()
+                        .and_then(|p| p.item.as_ref())
+                        .map(|t| t.uri.clone())
+                };
+                if uri(&pb) != uri(&self.playback) {
+                    self.text_scroll = 0;
+                }
                 self.playback = pb;
                 self.playback_at = Instant::now();
                 self.pending_seek = None;
@@ -1021,6 +1139,10 @@ impl App {
                     sel(&mut page.state, page.rows.len(), 0);
                 }
             }
+            Msg::Shows(shows) => {
+                sel(&mut self.shows_state, shows.len(), 0);
+                self.shows = Some(shows);
+            }
             Msg::Search(items) => {
                 self.searching = false;
                 self.search_results = items;
@@ -1060,6 +1182,9 @@ impl App {
             Msg::Queued => {}
             Msg::Info(s) => self.info(s),
             Msg::Error(s) => {
+                if self.shows.is_none() {
+                    self.shows_requested = false;
+                }
                 self.searching = false;
                 for p in self.pages.values_mut().flatten() {
                     p.loading = false;
@@ -1205,7 +1330,7 @@ impl App {
             KeyCode::BackTab => {
                 self.set_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()])
             }
-            KeyCode::Char(c @ '1'..='5') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char(' ') => self.toggle_play(),
             KeyCode::Char('n') => self.skip(true),
             KeyCode::Char('p') => self.skip(false),
@@ -1218,8 +1343,14 @@ impl App {
             KeyCode::Char('d') => self.open_devices(),
             KeyCode::Char('v') => self.viz_mode = self.viz_mode.next(),
             KeyCode::Char('L') => {
-                self.show_lyrics = !self.show_lyrics;
-                if self.show_lyrics {
+                // From another tab, L goes to the words rather than hiding them.
+                let show = self.tab != Tab::Now || !self.showing_text();
+                if self.playing_episode() {
+                    self.show_transcript = show;
+                } else {
+                    self.show_lyrics = show;
+                }
+                if show {
                     self.tab = Tab::Now;
                     self.lyrics_failed = None;
                     self.load_lyrics();
@@ -1239,6 +1370,7 @@ impl App {
         match tab {
             Tab::Queue => self.load_queue(),
             Tab::Profile => self.load_profile_once(),
+            Tab::Podcasts if !self.shows_requested => self.load_shows(),
             _ => {}
         }
     }
@@ -1279,7 +1411,33 @@ impl App {
         }
 
         match self.tab {
+            // Scroll text that doesn't follow the audio by itself.
+            Tab::Now if delta != 0 && self.showing_text() => {
+                self.text_scroll = (self.text_scroll as isize + delta).clamp(0, 5_000) as u16;
+                true
+            }
             Tab::Now => false,
+            Tab::Podcasts => {
+                let shows = self.shows.as_deref().unwrap_or_default();
+                if delta != 0 {
+                    sel(&mut self.shows_state, shows.len(), delta);
+                    return true;
+                }
+                match code {
+                    KeyCode::Enter | KeyCode::Char('l') => {
+                        if let Some(s) = self.shows_state.selected().and_then(|i| shows.get(i)) {
+                            self.open_show(s.clone());
+                        }
+                        true
+                    }
+                    KeyCode::Char('R') => {
+                        self.load_shows();
+                        self.info("Refreshing podcasts");
+                        true
+                    }
+                    _ => false,
+                }
+            }
             Tab::Library => {
                 if delta != 0 {
                     sel(&mut self.library_state, self.library.len(), delta);
@@ -1347,7 +1505,7 @@ impl App {
                             Some(Item::Album(a)) => self.play_context(a.uri.clone(), &a.name),
                             Some(Item::Artist(a)) => self.play_context(a.uri.clone(), &a.name),
                             Some(Item::Playlist(p)) => self.play_context(p.uri.clone(), &p.name),
-                            Some(Item::Track(t)) => self.play_track_in_album(&t),
+                            Some(Item::Track(t)) => self.open_item(Item::Track(t)),
                             _ => {}
                         }
                         true

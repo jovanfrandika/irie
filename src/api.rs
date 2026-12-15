@@ -142,9 +142,43 @@ pub struct Track {
     /// Set for podcast episodes.
     pub show: Option<Named>,
     pub is_local: bool,
+    /// Episodes only, as are the next two.
+    pub description: Option<String>,
+    pub release_date: Option<String>,
+    pub resume_point: Option<ResumePoint>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ResumePoint {
+    pub fully_played: bool,
+    pub resume_position_ms: u64,
+}
+
+/// A podcast.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Show {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub publisher: String,
+    pub total_episodes: u64,
 }
 
 impl Track {
+    pub fn is_episode(&self) -> bool {
+        self.show.is_some() || self.uri.starts_with("spotify:episode:")
+    }
+
+    /// Where to pick an episode up again (0 for new or finished ones).
+    pub fn resume_ms(&self) -> u64 {
+        match &self.resume_point {
+            Some(r) if !r.fully_played => r.resume_position_ms,
+            _ => 0,
+        }
+    }
+
     pub fn artist_line(&self) -> String {
         if !self.artists.is_empty() {
             self.artists
@@ -254,6 +288,8 @@ pub struct SearchResults {
     pub artists: Option<Paging<Artist>>,
     pub albums: Option<Paging<Album>>,
     pub playlists: Option<Paging<Playlist>>,
+    pub shows: Option<Paging<Show>>,
+    pub episodes: Option<Paging<Track>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,9 +606,44 @@ impl Api {
             .collect())
     }
 
+    /// Podcasts you follow.
+    pub async fn shows(&self) -> Result<Vec<Show>> {
+        #[derive(Deserialize)]
+        struct Saved {
+            show: Option<Show>,
+        }
+        let saved: Vec<Saved> = self.all_pages("/me/shows?limit=50", 500).await?;
+        Ok(saved.into_iter().filter_map(|s| s.show).collect())
+    }
+
+    /// A show's newest episodes (with the show filled in on each).
+    pub async fn episodes(&self, show: &Show) -> Result<Vec<Track>> {
+        let mut eps: Vec<Track> = self
+            .all_pages(&format!("/shows/{}/episodes?limit=50", show.id), 100)
+            .await?;
+        for e in &mut eps {
+            e.show = Some(Named {
+                name: show.name.clone(),
+                uri: show.uri.clone(),
+            });
+        }
+        Ok(eps)
+    }
+
+    pub async fn play_episode(&self, device: Option<&str>, uri: &str, from_ms: u64) -> Result<()> {
+        let body = json!({ "uris": [uri], "position_ms": from_ms });
+        self.send(
+            Method::PUT,
+            &Self::with_device("/me/player/play", device),
+            Some(body),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn search(&self, q: &str) -> Result<SearchResults> {
         self.get(&format!(
-            "/search?q={}&type=track,artist,album,playlist&limit=10",
+            "/search?q={}&type=track,artist,album,playlist,show,episode&limit=10",
             enc(q)
         ))
         .await
