@@ -303,6 +303,7 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                 .collect();
             let level = app.analyzer.level;
             let canvas = Canvas::default()
+                .background_color(th().bg)
                 .marker(Marker::Braille)
                 .x_bounds([0.0, n as f64])
                 .y_bounds([-1.0, 1.0])
@@ -1512,6 +1513,58 @@ mod tests {
             app.help = false;
             app.devices = None;
         }
+        // A theme that paints its own background must cover every cell: any
+        // left at the terminal's default shows up as a black box.
+        let mut holes = std::collections::BTreeSet::new();
+        for theme in crate::theme::ThemeName::ALL {
+            crate::theme::set(theme);
+            if th().bg == Color::Reset {
+                continue;
+            }
+            for tab in Tab::ALL {
+                for mode in [Mode::Bars, Mode::Mirror, Mode::Wave] {
+                    for popup in ["", "help", "devices"] {
+                        app.tab = tab;
+                        app.viz_mode = mode;
+                        app.help = popup == "help";
+                        app.devices = (popup == "devices").then(|| {
+                            (
+                                vec![Device {
+                                    name: "irie".into(),
+                                    ..Default::default()
+                                }],
+                                TableState::default(),
+                            )
+                        });
+                        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+                        term.draw(|f| draw(f, &mut app)).unwrap();
+                        let n = term
+                            .backend()
+                            .buffer()
+                            .content
+                            .iter()
+                            .filter(|c| c.bg == Color::Reset)
+                            .count();
+                        if n > 0 {
+                            holes.insert(format!(
+                                "{} / {} / {} / {popup}: {n} cells",
+                                theme.label(),
+                                tab.title(),
+                                mode.label()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        app.help = false;
+        app.devices = None;
+        assert!(
+            holes.is_empty(),
+            "unpainted cells:\n{}",
+            holes.into_iter().collect::<Vec<_>>().join("\n")
+        );
+
         // Pages: artist (tracks + albums), album and playlist, on several tabs.
         use crate::api::{Album, Named};
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
