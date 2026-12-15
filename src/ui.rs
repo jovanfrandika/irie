@@ -1,7 +1,7 @@
 //! Rendering.
 
 use crate::api::{Track, fmt_ms};
-use crate::app::{App, Item, Page, PageKind, Tab};
+use crate::app::{App, Item, Page, PageKind, SaveForm, Tab};
 use crate::theme::{halftone_cell, th};
 use crate::visualizer::Mode;
 use ratatui::{
@@ -138,9 +138,87 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
         f.render_stateful_widget(t, area, st);
     }
 
+    if let Some(form) = &app.save_form {
+        draw_save_form(f, app, form);
+    }
+
     if app.help {
         draw_help(f);
     }
+}
+
+/// Save a stretch of listening as a playlist, with a live count.
+fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
+    let area = popup(f.area(), 66, 11);
+    f.render_widget(Clear, area);
+    let dim = Style::new().fg(th().dim);
+    let mut lines = vec![Line::from("")];
+    for (i, label) in SaveForm::LABELS.iter().enumerate() {
+        let on = i == form.focus;
+        let mut spans = vec![
+            Span::styled(
+                format!("  {label:<10}"),
+                if on {
+                    Style::new().fg(th().accent).bold()
+                } else {
+                    dim
+                },
+            ),
+            Span::styled(form.fields[i].clone(), Style::new().fg(th().fg)),
+        ];
+        if on {
+            spans.push(Span::styled("▏", Style::new().fg(th().accent)));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    let say = |s: String, c: Color| Line::from(Span::styled(format!("  {s}"), Style::new().fg(c)));
+    match (&form.plays, form.range()) {
+        _ if form.busy => lines.push(say("Saving…".into(), th().accent)),
+        (_, Err(e)) => lines.push(say(e.to_string(), th().red)),
+        (None, _) => lines.push(say("Loading your plays…".into(), th().dim)),
+        (Some(plays), Ok(range)) => {
+            let songs = crate::history::unique(&range.pick(plays));
+            let ms: u64 = songs.iter().map(|s| s.ms).sum();
+            lines.push(say(
+                format!("{}: {} songs, {}", range.label(), songs.len(), fmt_ms(ms)),
+                if songs.is_empty() {
+                    th().red
+                } else {
+                    th().accent
+                },
+            ));
+            // Say so when the range starts before the log does.
+            if let Some(first) = plays.first()
+                && first.at > range.from.timestamp_millis() + 60_000
+            {
+                let t = chrono::DateTime::from_timestamp_millis(first.at).unwrap_or_default();
+                let t = t.with_timezone(&chrono::Local).format("%-d %b %H:%M");
+                lines.push(say(format!("irie's record starts {t}"), th().dim));
+            }
+            let mine: Vec<_> = app
+                .library
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Playlist(p) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect();
+            let me = app.me.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
+            lines.push(say(
+                match crate::history::find_own(&mine, me, &form.fields[2]) {
+                    _ if form.fields[2].trim().is_empty() => "Give the playlist a name".into(),
+                    Some(p) => format!("Adds to your playlist \"{}\"", p.name),
+                    None => "Creates a new private playlist".into(),
+                },
+                th().dim,
+            ));
+        }
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(block("Save what you played · enter to save · esc")),
+        area,
+    );
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
@@ -233,7 +311,11 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                 Style::new().fg(th().strong).bold(),
             )),
             Line::from(Span::styled(
-                "Pick something from Library (2), Podcasts (6) or Search (/).",
+                format!(
+                    "Pick something from Library ({}), Podcasts ({}) or Search (/).",
+                    Tab::Library.number(),
+                    Tab::Podcasts.number()
+                ),
                 Style::new().fg(th().dim),
             )),
         ],
@@ -1281,7 +1363,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("A/B", "artist/album"),
         ],
         Tab::Queue => &[("enter", "skip to"), ("R", "refresh")],
-        Tab::Profile => &[("enter", "play"), ("a", "queue"), ("t", "time range")],
+        Tab::Profile => &[
+            ("enter", "play"),
+            ("a", "queue"),
+            ("t", "time range"),
+            ("S", "save played songs"),
+        ],
     };
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in hints.iter().chain(&[("?", "help"), ("q", "quit")]) {
@@ -1304,6 +1391,7 @@ fn draw_help(f: &mut Frame) {
         ("v", "cycle visualizer style"),
         ("L", "show lyrics / transcript"),
         ("T", "cycle color theme"),
+        ("S", "save played songs as a playlist"),
         ("/", "search"),
         ("q / ctrl-c", "quit"),
         ("", ""),
@@ -1769,5 +1857,74 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn save_form_counts_songs_and_types_into_fields() {
+        use crate::history::Play;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        assert_eq!(Tab::ALL[0], Tab::Profile);
+        assert_eq!(app.tab, Tab::Now, "still opens on Now Playing");
+        let now = chrono::Local::now().timestamp_millis();
+        let play = |min: i64, uri: &str| Play {
+            at: now - min * 60_000,
+            uri: uri.into(),
+            name: uri.into(),
+            artist: String::new(),
+            ms: 180_000,
+        };
+        app.save_form = Some(SaveForm {
+            fields: ["1h".into(), "now".into(), "Tea".into()],
+            focus: 0,
+            plays: Some(vec![
+                play(90, "a"),
+                play(30, "b"),
+                play(20, "c"),
+                play(10, "b"),
+            ]),
+            busy: false,
+        });
+        let screen = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect::<String>()
+        };
+        let s = screen(&mut app);
+        assert!(
+            s.contains("2 songs, 6:00") && s.contains("Creates a new private playlist"),
+            "{s}"
+        );
+        if std::env::var_os("IRIE_DUMP").is_some() {
+            println!("{s}");
+        }
+        // Typing goes to the form: q and 2 must not quit or switch tabs.
+        for c in [
+            KeyCode::Backspace,
+            KeyCode::Backspace,
+            KeyCode::Char('2'),
+            KeyCode::Char('h'),
+            KeyCode::Tab,
+            KeyCode::Tab,
+            KeyCode::Char('q'),
+        ] {
+            app.on_event(Event::Key(KeyEvent::new(c, KeyModifiers::NONE)));
+        }
+        let form = app.save_form.as_ref().unwrap();
+        assert_eq!(form.fields, ["2h", "now", "Teaq"]);
+        assert!(app.running && app.tab == Tab::Now);
+        assert!(screen(&mut app).contains("3 songs, 9:00"));
+        app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.save_form.is_none());
     }
 }

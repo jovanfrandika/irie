@@ -594,6 +594,56 @@ impl Api {
             .collect())
     }
 
+    /// The last 50 plays, or those after a moment (Unix milliseconds).
+    pub async fn recent_plays(&self, after: Option<i64>) -> Result<Vec<crate::history::Play>> {
+        #[derive(Deserialize)]
+        struct Played {
+            played_at: String,
+            track: Option<Track>,
+        }
+        let after = after.map(|ms| format!("&after={ms}")).unwrap_or_default();
+        let p: Paging<Played> = self
+            .get(&format!("/me/player/recently-played?limit=50{after}"))
+            .await?;
+        Ok(flatten(Some(p))
+            .into_iter()
+            .filter_map(|i| {
+                let at = chrono::DateTime::parse_from_rfc3339(&i.played_at).ok()?;
+                let t = i.track?;
+                Some(crate::history::Play {
+                    at: at.timestamp_millis(),
+                    artist: t.artist_line(),
+                    uri: t.uri,
+                    name: t.name,
+                    ms: t.duration_ms,
+                })
+            })
+            .collect())
+    }
+
+    /// A new private playlist.
+    pub async fn create_playlist(&self, name: &str, description: &str) -> Result<Playlist> {
+        let body = json!({ "name": name, "description": description, "public": false });
+        let v = self
+            .send(Method::POST, "/me/playlists", Some(body))
+            .await?
+            .unwrap_or(Value::Null);
+        let p: Playlist = serde_json::from_value(v)?;
+        if p.id.is_empty() {
+            bail!("Spotify didn't return the new playlist");
+        }
+        Ok(p)
+    }
+
+    pub async fn add_to_playlist(&self, id: &str, uris: &[String]) -> Result<()> {
+        for chunk in uris.chunks(100) {
+            let path = format!("/playlists/{id}/items");
+            self.send(Method::POST, &path, Some(json!({ "uris": chunk })))
+                .await?;
+        }
+        Ok(())
+    }
+
     // ----- library -----
 
     pub async fn playlists(&self) -> Result<Vec<Playlist>> {

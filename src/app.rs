@@ -3,6 +3,7 @@
 use crate::api::{
     Album, Api, Artist, Device, PlaybackState, Playlist, Queue, Show, TimeRange, Track, User,
 };
+use crate::history::{self, Play, Range};
 use crate::visualizer::{self, Analyzer, FFT_SIZE};
 use crate::webplayer::{SpeakerEvent, WebSpeaker};
 use anyhow::Result;
@@ -24,11 +25,11 @@ pub enum Tab {
 
 impl Tab {
     pub const ALL: [Tab; 6] = [
+        Tab::Profile,
         Tab::Now,
         Tab::Library,
         Tab::Search,
         Tab::Queue,
-        Tab::Profile,
         Tab::Podcasts,
     ];
     pub fn title(self) -> &'static str {
@@ -40,6 +41,10 @@ impl Tab {
             Tab::Profile => "Profile",
             Tab::Podcasts => "Podcasts",
         }
+    }
+    /// The number key that opens it.
+    pub fn number(self) -> usize {
+        self.index() + 1
     }
     fn index(self) -> usize {
         Self::ALL.iter().position(|t| *t == self).unwrap_or(0)
@@ -128,7 +133,29 @@ impl Page {
     }
 }
 
+/// The form for saving a stretch of listening as a playlist.
+pub struct SaveForm {
+    /// From, to, playlist name.
+    pub fields: [String; 3],
+    pub focus: usize,
+    /// Recorded plays; `None` until they load.
+    pub plays: Option<Vec<Play>>,
+    pub busy: bool,
+}
+
+impl SaveForm {
+    pub const LABELS: [&'static str; 3] = ["From", "To", "Playlist"];
+
+    pub fn range(&self) -> Result<Range> {
+        Range::parse(&self.fields[0], &self.fields[1], chrono::Local::now())
+    }
+}
+
 pub enum Msg {
+    /// Recorded plays, for the open form.
+    Plays(Vec<Play>),
+    /// A playlist was saved, or it failed (the form stays open).
+    Saved(std::result::Result<String, String>),
     Playback(Option<PlaybackState>),
     Me(User),
     Counts(crate::api::LibraryCounts),
@@ -200,6 +227,10 @@ pub struct App {
     pub queue_state: TableState,
 
     pub devices: Option<(Vec<Device>, TableState)>,
+    pub save_form: Option<SaveForm>,
+    /// Where plays are recorded; `None` when history is off.
+    pub history_file: Option<std::path::PathBuf>,
+    last_history: Option<Instant>,
 
     pub status: Option<(String, bool, Instant)>,
     pub analyzer: Analyzer,
@@ -279,6 +310,9 @@ impl App {
             queue: None,
             queue_state: TableState::default(),
             devices: None,
+            save_form: None,
+            history_file: None,
+            last_history: None,
             status: None,
             analyzer: Analyzer::default(),
             viz_mode: visualizer::Mode::Bars,
@@ -347,12 +381,96 @@ impl App {
         self.load_top();
     }
 
+    /// Record new plays every 20 minutes: well inside the 50 songs Spotify
+    /// remembers, and cheap on requests.
+    fn record_history(&mut self) {
+        let due = self
+            .last_history
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(20 * 60));
+        let Some(file) = self.history_file.clone().filter(|_| due) else {
+            return;
+        };
+        self.last_history = Some(Instant::now());
+        let api = self.api.clone();
+        tokio::spawn(async move {
+            match history::sync(&api, &file).await {
+                Ok(n) => log::info!("history: {n} new plays"),
+                // Not urgent: the next round picks them up.
+                Err(e) => log::warn!("history: {e:#}"),
+            }
+        });
+    }
+
+    fn open_save_form(&mut self) {
+        let Some(file) = self.history_file.clone() else {
+            return self.error("History is off: remove history = false from your config");
+        };
+        self.save_form = Some(SaveForm {
+            fields: [
+                "today".into(),
+                "now".into(),
+                chrono::Local::now().format("Played %-d %b").to_string(),
+            ],
+            focus: 0,
+            plays: None,
+            busy: false,
+        });
+        let api = self.api.clone();
+        self.spawn(async move {
+            if let Err(e) = history::sync(&api, &file).await {
+                log::warn!("history: {e:#}");
+            }
+            Ok(Msg::Plays(history::load(&file)?))
+        });
+    }
+
+    fn on_save_key(&mut self, key: KeyEvent) {
+        let Some(form) = &mut self.save_form else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => self.save_form = None,
+            KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % 3,
+            KeyCode::BackTab | KeyCode::Up => form.focus = (form.focus + 2) % 3,
+            KeyCode::Backspace => {
+                form.fields[form.focus].pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                form.fields[form.focus].clear()
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                form.fields[form.focus].push(c)
+            }
+            KeyCode::Enter => {
+                let (Some(plays), Ok(range)) = (&form.plays, form.range()) else {
+                    return;
+                };
+                let picked = range.pick(plays);
+                if picked.is_empty() || form.fields[2].trim().is_empty() {
+                    return;
+                }
+                form.busy = true;
+                let name = form.fields[2].clone();
+                let api = self.api.clone();
+                self.spawn(async move {
+                    let saved = history::save(&api, &picked, &name, &range).await;
+                    Ok(Msg::Saved(saved.map_err(|e| format!("{e:#}"))))
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// Periodic poll: often while playing, rarely otherwise, never while
     /// Spotify has asked irie to pause.
     pub fn poll(&mut self) {
         if self.api.rate_limit_remaining().is_some() {
             return;
         }
+        self.record_history();
         let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
         // A local player (web or librespot) pushes changes as they happen,
         // so polling is only a safety net there.
@@ -1144,6 +1262,22 @@ impl App {
                     sel(&mut page.state, page.rows.len(), 0);
                 }
             }
+            Msg::Plays(plays) => {
+                if let Some(f) = &mut self.save_form {
+                    f.plays = Some(plays);
+                }
+            }
+            Msg::Saved(Ok(done)) => {
+                self.save_form = None;
+                self.info(done);
+                self.load_playlists();
+            }
+            Msg::Saved(Err(e)) => {
+                if let Some(f) = &mut self.save_form {
+                    f.busy = false;
+                }
+                self.error(e);
+            }
             Msg::Cover(palette) => {
                 if let Some(p) = palette {
                     crate::theme::set_auto_palette(p);
@@ -1354,6 +1488,9 @@ impl App {
             self.help = false;
             return;
         }
+        if self.save_form.is_some() {
+            return self.on_save_key(key);
+        }
         if self.devices.is_some() {
             return self.on_devices_key(key);
         }
@@ -1397,6 +1534,7 @@ impl App {
                 }
             }
             KeyCode::Char('T') => self.cycle_theme(),
+            KeyCode::Char('S') => self.open_save_form(),
             KeyCode::Char('/') => {
                 self.set_tab(Tab::Search);
                 self.search_editing = true;

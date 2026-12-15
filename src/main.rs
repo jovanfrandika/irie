@@ -4,6 +4,7 @@ mod auth;
 #[cfg(target_os = "macos")]
 mod capture;
 mod config;
+mod history;
 mod hostproc;
 mod lyrics;
 mod oauth;
@@ -63,6 +64,37 @@ enum Cmd {
     Playlists,
     /// List Spotify Connect devices
     Devices,
+    /// Show the songs you played (default: today), or save them as a playlist
+    History {
+        #[command(subcommand)]
+        action: Option<HistoryCmd>,
+        #[command(flatten)]
+        range: RangeArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct RangeArgs {
+    /// Start: 14:00, "yesterday 20:00", 3h, 2026-12-10 or "2026-12-10 20:00"
+    #[arg(long, default_value = "today")]
+    from: String,
+    /// End, in the same forms
+    #[arg(long, default_value = "now")]
+    to: String,
+}
+
+#[derive(Subcommand)]
+enum HistoryCmd {
+    /// Save the songs as a playlist: adds to yours with this name, or creates it
+    Save {
+        name: String,
+        #[command(flatten)]
+        range: RangeArgs,
+    },
+    /// Record new plays now (irie does this by itself while it runs)
+    Sync,
+    /// Delete the recorded history
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -121,6 +153,16 @@ async fn run() -> Result<()> {
             println!("Logged out.");
             return Ok(());
         }
+        Some(Cmd::History {
+            action: Some(HistoryCmd::Clear),
+            ..
+        }) => {
+            match std::fs::remove_file(paths.history_file()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => println!("Deleted the recorded history."),
+            }
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -129,6 +171,9 @@ async fn run() -> Result<()> {
 
     match cli.cmd {
         None => tui(cfg, paths, api).await,
+        Some(Cmd::History { action, range }) => {
+            history_cmd(action, range, &cfg, &paths, &api).await
+        }
         Some(cmd) => command(cmd, &api).await,
     }
 }
@@ -256,7 +301,50 @@ async fn command(cmd: Cmd, api: &Api) -> Result<()> {
                 );
             }
         }
-        Cmd::Login | Cmd::Logout => unreachable!(),
+        Cmd::Login | Cmd::Logout | Cmd::History { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+async fn history_cmd(
+    action: Option<HistoryCmd>,
+    range: RangeArgs,
+    cfg: &Config,
+    paths: &Paths,
+    api: &Api,
+) -> Result<()> {
+    if !cfg.history {
+        bail!("history is off; remove `history = false` from your config to use it");
+    }
+    let file = paths.history_file();
+    let synced = history::sync(api, &file).await;
+    if let Some(HistoryCmd::Sync) = action {
+        println!("{} new plays recorded.", synced?);
+        return Ok(());
+    }
+    // What's already recorded is still useful.
+    if let Err(e) = synced {
+        eprintln!("couldn't get the latest plays: {e:#}");
+    }
+    let (name, range) = match action {
+        Some(HistoryCmd::Save { name, range }) => (Some(name), range),
+        _ => (None, range),
+    };
+    let range = history::Range::parse(&range.from, &range.to, chrono::Local::now())?;
+    let plays = range.pick(&history::load(&file)?);
+    if let Some(name) = name {
+        println!("{}.", history::save(api, &plays, &name, &range).await?);
+        return Ok(());
+    }
+    println!("{}: {} plays", range.label(), plays.len());
+    for p in &plays {
+        let at = chrono::DateTime::from_timestamp_millis(p.at).unwrap_or_default();
+        println!(
+            "  {}  {} — {}",
+            at.with_timezone(&chrono::Local).format("%-d %b %H:%M"),
+            p.name,
+            p.artist
+        );
     }
     Ok(())
 }
@@ -306,6 +394,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     if speaker.is_none() {
         app.engine_error = Some("engine offline".into());
     }
+    app.history_file = cfg.history.then(|| paths.history_file());
     app.startup();
 
     let mut terminal = ratatui::init();

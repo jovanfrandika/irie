@@ -25,7 +25,9 @@ pub struct Config {
     pub autoconnect: bool,
     /// Page that hosts the web player.
     pub player_url: String,
-    /// Show synth keys and a visualizer on the MacBook Touch Bar (macOS).
+    /// Keep a local log of played songs, for saving a time range as a playlist.
+    pub history: bool,
+    /// Show playback controls and a visualizer on the MacBook Touch Bar (macOS).
     pub touch_bar: bool,
     /// Color theme: see `ThemeName` ("dark", "ocean", "auto", ...).
     pub theme: crate::theme::ThemeName,
@@ -41,6 +43,7 @@ impl Default for Config {
             autoconnect: true,
             player_url: "https://irie.frandika.com/player".into(),
             theme: crate::theme::ThemeName::Dark,
+            history: true,
             touch_bar: true,
         }
     }
@@ -69,6 +72,10 @@ impl Paths {
 
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
+    }
+
+    pub fn history_file(&self) -> PathBuf {
+        self.config_dir.join("history.jsonl")
     }
 
     pub fn token_file(&self) -> PathBuf {

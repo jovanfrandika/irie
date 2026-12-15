@@ -22,6 +22,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 anyhow = "1"
 directories = "6.0.0"
 rustfft = "6.4.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 quick-xml = "0.38"
 jpeg-decoder = { version = "0.3", default-features = false }
 unicode-width = "0.2"
