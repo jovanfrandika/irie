@@ -212,6 +212,7 @@ mod tests {
             artists: vec![Named {
                 name: "Bob Marley & The Wailers".into(),
                 uri: String::new(),
+                ..Default::default()
             }],
             album: Some(Album {
                 name: "Exodus (Deluxe Edition)".into(),

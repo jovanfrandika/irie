@@ -1,7 +1,8 @@
 //! TUI application state, input handling and background work.
 
 use crate::api::{
-    Album, Api, Artist, Device, PlaybackState, Playlist, Queue, Show, TimeRange, Track, User,
+    Album, Api, Artist, Audiobook, Device, PlaybackState, Playlist, Queue, Show, TimeRange, Track,
+    User,
 };
 use crate::history::{self, Play, Range};
 use crate::visualizer::{self, Analyzer, FFT_SIZE};
@@ -21,16 +22,18 @@ pub enum Tab {
     Queue,
     Profile,
     Podcasts,
+    Audiobooks,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Profile,
         Tab::Now,
         Tab::Library,
         Tab::Search,
         Tab::Queue,
         Tab::Podcasts,
+        Tab::Audiobooks,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -40,6 +43,15 @@ impl Tab {
             Tab::Queue => "Queue",
             Tab::Profile => "Profile",
             Tab::Podcasts => "Podcasts",
+            Tab::Audiobooks => "Audiobooks",
+        }
+    }
+    /// For narrow terminals.
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Tab::Now => "Now",
+            Tab::Audiobooks => "Books",
+            t => t.title(),
         }
     }
     /// The number key that opens it.
@@ -59,6 +71,7 @@ pub enum Item {
     Album(Album),
     Artist(Artist),
     Show(Show),
+    Book(Audiobook),
 }
 
 /// How to start playback from a track list.
@@ -77,6 +90,7 @@ pub enum PageKind {
     Album,
     Artist,
     Show,
+    Book,
 }
 
 impl PageKind {
@@ -86,6 +100,7 @@ impl PageKind {
             PageKind::Album => "ALBUM",
             PageKind::Artist => "ARTIST",
             PageKind::Show => "PODCAST",
+            PageKind::Book => "AUDIOBOOK",
         }
     }
 }
@@ -166,6 +181,7 @@ pub enum Msg {
         rows: Vec<Item>,
     },
     Shows(Vec<Show>),
+    Books(Vec<Audiobook>),
     Cover(Option<crate::theme::Palette>),
     Search(Vec<Item>),
     Queue(Queue),
@@ -216,6 +232,12 @@ pub struct App {
     pub shows: Option<Vec<Show>>,
     pub shows_state: TableState,
     shows_requested: bool,
+    /// Audiobooks saved in Spotify; `None` until they load.
+    pub books: Option<Vec<Audiobook>>,
+    pub books_state: TableState,
+    books_requested: bool,
+    /// The locked chapter last explained; enter again tries it anyway.
+    locked_warned: Option<String>,
 
     pub search_input: String,
     pub search_editing: bool,
@@ -260,6 +282,44 @@ pub struct App {
     pub lyrics: std::collections::HashMap<String, Option<crate::lyrics::Lyrics>>,
 }
 
+/// "67 chapters", and how many of them Spotify won't play for you.
+fn chapters_line(chapters: &[Track]) -> String {
+    let (n, locked) = (
+        chapters.len(),
+        chapters.iter().filter(|c| c.is_locked()).count(),
+    );
+    let total = format!("{n} chapter{}", if n == 1 { "" } else { "s" });
+    match locked {
+        0 => total,
+        _ if locked == n => format!("{total}, all locked until you buy the book in Spotify"),
+        _ => format!("{total}, {locked} locked until you buy the book in Spotify"),
+    }
+}
+
+/// Chapter `idx` and the playable ones after it. Spotify takes about 100.
+fn chapters_from(chapters: &[Track], idx: usize) -> Vec<String> {
+    chapters
+        .iter()
+        .enumerate()
+        .skip(idx)
+        .filter(|(i, c)| *i == idx || !c.is_locked())
+        .map(|(_, c)| c.uri.clone())
+        .take(100)
+        .collect()
+}
+
+/// Where to pick a book up: the last chapter you're part-way through, else
+/// the one after the last you finished, else the start.
+fn continue_at(chapters: &[Track]) -> Option<usize> {
+    let open = |c: &Track| !c.is_locked();
+    let done = |c: &Track| c.resume_point.as_ref().is_some_and(|r| r.fully_played);
+    if let Some(i) = chapters.iter().rposition(|c| open(c) && c.resume_ms() > 0) {
+        return Some(i);
+    }
+    let start = chapters.iter().rposition(done).map_or(0, |i| i + 1);
+    (start..chapters.len()).find(|&i| open(&chapters[i]))
+}
+
 fn sel(state: &mut TableState, len: usize, delta: isize) {
     if len == 0 {
         state.select(None);
@@ -302,6 +362,10 @@ impl App {
             shows: None,
             shows_state: TableState::default(),
             shows_requested: false,
+            books: None,
+            books_state: TableState::default(),
+            books_requested: false,
+            locked_warned: None,
             search_input: String::new(),
             search_editing: false,
             search_results: vec![],
@@ -489,6 +553,13 @@ impl App {
             .is_some_and(Track::is_episode)
     }
 
+    pub fn playing_chapter(&self) -> bool {
+        self.playback
+            .as_ref()
+            .and_then(|p| p.item.as_ref())
+            .is_some_and(Track::is_chapter)
+    }
+
     /// Now Playing shows words (lyrics, or a podcast's transcript or notes)
     /// rather than the visualizer.
     pub fn showing_text(&self) -> bool {
@@ -505,17 +576,76 @@ impl App {
         self.spawn(async move { Ok(Msg::Shows(api.shows().await?)) });
     }
 
+    fn load_books(&mut self) {
+        self.books_requested = true;
+        let api = self.api.clone();
+        self.spawn(async move { Ok(Msg::Books(api.audiobooks().await?)) });
+    }
+
+    fn open_book(&mut self, b: Audiobook) {
+        if b.uri.is_empty() {
+            return;
+        }
+        let mut sub = vec![];
+        if !b.authors.is_empty() {
+            sub.push(format!("by {}", b.author_line()));
+        }
+        if !b.narrators.is_empty() {
+            sub.push(format!("read by {}", b.narrator_line()));
+        }
+        self.push_page(Page::new(
+            PageKind::Book,
+            b.uri.clone(),
+            b.name.clone(),
+            sub.join(" · "),
+        ));
+        let api = self.api.clone();
+        self.spawn(async move {
+            let chapters = api.chapters(&b).await?;
+            // What you can play matters more than who reads it: put it first.
+            sub.insert(0, chapters_line(&chapters));
+            Ok(Msg::Page {
+                key: b.uri,
+                subtitle: Some(sub.join(" · ")),
+                rows: chapters.into_iter().map(Item::Track).collect(),
+            })
+        });
+    }
+
+    /// Play a book from chapter `idx` on, resuming where you left off in it.
+    fn play_chapters(&mut self, chapters: &[Track], idx: usize) {
+        let Some(t) = chapters.get(idx).cloned() else {
+            return;
+        };
+        if t.is_locked() && self.locked_warned.as_ref() != Some(&t.uri) {
+            self.locked_warned = Some(t.uri.clone());
+            return self.error(
+                "Spotify says you need to buy this book to play this chapter. Press enter again to try anyway.",
+            );
+        }
+        self.locked_warned = None;
+        self.play_spoken(&t, chapters_from(chapters, idx));
+    }
+
     fn play_episode(&mut self, t: &Track) {
+        if t.is_chapter() {
+            return self.play_chapters(std::slice::from_ref(t), 0);
+        }
+        self.play_spoken(t, vec![t.uri.clone()]);
+    }
+
+    /// Play `uris`, whose first is `t`, from where you left off in `t`.
+    fn play_spoken(&mut self, t: &Track, uris: Vec<String>) {
         let dev = self.target_device();
         let api = self.api.clone();
-        let (uri, from) = (t.uri.clone(), t.resume_ms());
+        let from = t.resume_ms();
         self.info(if from > 0 {
             format!("Resuming {} at {}", t.name, crate::api::fmt_ms(from))
         } else {
             format!("Playing {}", t.name)
         });
         self.command("play", async move {
-            api.play_episode(dev.as_deref(), &uri, from).await
+            api.play_episodes(dev.as_deref(), &uris, from).await
         });
     }
 
@@ -899,6 +1029,7 @@ impl App {
             Item::Album(a) => self.open_album(&a.uri, &a.name),
             Item::Artist(a) => self.open_artist(&a.uri, &a.name),
             Item::Show(s) => self.open_show(s),
+            Item::Book(b) => self.open_book(b),
             Item::Track(t) if t.is_episode() => self.play_episode(&t),
             Item::Track(t) => self.play_track_in_album(&t),
         }
@@ -1040,6 +1171,15 @@ impl App {
             return;
         };
         if let Some(s) = t.show.as_ref().filter(|s| !s.uri.is_empty()) {
+            if t.is_chapter() {
+                return self.open_book(Audiobook {
+                    id: crate::api::uri_id(&s.uri).to_string(),
+                    name: s.name.clone(),
+                    uri: s.uri.clone(),
+                    description: s.description.clone(),
+                    ..Default::default()
+                });
+            }
             return self.open_show(Show {
                 id: crate::api::uri_id(&s.uri).to_string(),
                 name: s.name.clone(),
@@ -1083,6 +1223,10 @@ impl App {
                 let (kind, key, selected) = (page.kind, page.key.clone(), page.selected().cloned());
                 let tracks = page.tracks();
                 match selected {
+                    Some(Item::Track(t)) if kind == PageKind::Book => {
+                        let idx = tracks.iter().position(|x| x.uri == t.uri).unwrap_or(0);
+                        self.play_chapters(&tracks, idx)
+                    }
                     Some(Item::Track(t)) if t.is_episode() && kind == PageKind::Show => {
                         self.play_episode(&t)
                     }
@@ -1092,9 +1236,10 @@ impl App {
                             PageKind::Playlist | PageKind::Album => {
                                 self.play_tracks(PlayCtx::Context(key), &tracks, idx)
                             }
-                            PageKind::Liked | PageKind::Artist | PageKind::Show => {
-                                self.play_tracks(PlayCtx::Uris, &tracks, idx)
-                            }
+                            PageKind::Liked
+                            | PageKind::Artist
+                            | PageKind::Show
+                            | PageKind::Book => self.play_tracks(PlayCtx::Uris, &tracks, idx),
                         }
                     }
                     Some(other) => self.open_item(other),
@@ -1111,6 +1256,11 @@ impl App {
                 );
                 match kind {
                     PageKind::Liked => self.play_tracks(PlayCtx::Uris, &tracks, 0),
+                    PageKind::Book => match continue_at(&tracks) {
+                        Some(i) => self.play_chapters(&tracks, i),
+                        None if tracks.is_empty() => {}
+                        None => self.error("No chapters left that you can play"),
+                    },
                     // The newest episode, not the whole back catalogue.
                     PageKind::Show => {
                         if let Some(t) = tracks.first() {
@@ -1147,6 +1297,7 @@ impl App {
             items.extend(take(r.playlists).into_iter().take(5).map(Item::Playlist));
             items.extend(take(r.shows).into_iter().take(5).map(Item::Show));
             items.extend(take(r.episodes).into_iter().take(5).map(Item::Track));
+            items.extend(take(r.audiobooks).into_iter().take(5).map(Item::Book));
             Ok(Msg::Search(items))
         });
     }
@@ -1287,6 +1438,10 @@ impl App {
                 sel(&mut self.shows_state, shows.len(), 0);
                 self.shows = Some(shows);
             }
+            Msg::Books(books) => {
+                sel(&mut self.books_state, books.len(), 0);
+                self.books = Some(books);
+            }
             Msg::Search(items) => {
                 self.searching = false;
                 self.search_results = items;
@@ -1328,6 +1483,9 @@ impl App {
             Msg::Error(s) => {
                 if self.shows.is_none() {
                     self.shows_requested = false;
+                }
+                if self.books.is_none() {
+                    self.books_requested = false;
                 }
                 self.searching = false;
                 for p in self.pages.values_mut().flatten() {
@@ -1507,7 +1665,7 @@ impl App {
             KeyCode::BackTab => {
                 self.set_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()])
             }
-            KeyCode::Char(c @ '1'..='6') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='7') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char(' ') => self.toggle_play(),
             KeyCode::Char('n') => self.skip(true),
             KeyCode::Char('p') => self.skip(false),
@@ -1549,6 +1707,7 @@ impl App {
             Tab::Queue => self.load_queue(),
             Tab::Profile => self.load_profile_once(),
             Tab::Podcasts if !self.shows_requested => self.load_shows(),
+            Tab::Audiobooks if !self.books_requested => self.load_books(),
             _ => {}
         }
     }
@@ -1595,6 +1754,27 @@ impl App {
                 true
             }
             Tab::Now => false,
+            Tab::Audiobooks => {
+                let books = self.books.as_deref().unwrap_or_default();
+                if delta != 0 {
+                    sel(&mut self.books_state, books.len(), delta);
+                    return true;
+                }
+                match code {
+                    KeyCode::Enter | KeyCode::Char('l') => {
+                        if let Some(b) = self.books_state.selected().and_then(|i| books.get(i)) {
+                            self.open_book(b.clone());
+                        }
+                        true
+                    }
+                    KeyCode::Char('R') => {
+                        self.load_books();
+                        self.info("Refreshing audiobooks");
+                        true
+                    }
+                    _ => false,
+                }
+            }
             Tab::Podcasts => {
                 let shows = self.shows.as_deref().unwrap_or_default();
                 if delta != 0 {
@@ -1800,5 +1980,57 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ResumePoint;
+
+    fn chapter(uri: &str, playable: bool, at: u64, done: bool) -> Track {
+        Track {
+            uri: uri.into(),
+            chapter: true,
+            is_playable: Some(playable),
+            resume_point: Some(ResumePoint {
+                fully_played: done,
+                resume_position_ms: at,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn continues_books_where_you_left_off() {
+        let c = chapter;
+        let fresh = [c("a", false, 0, false), c("b", true, 0, false)];
+        assert_eq!(continue_at(&fresh), Some(1), "skips locked chapters");
+        let midway = [
+            c("a", true, 0, true),
+            c("b", true, 5000, false),
+            c("c", true, 0, false),
+        ];
+        assert_eq!(continue_at(&midway), Some(1));
+        let between = [c("a", true, 0, true), c("b", true, 0, false)];
+        assert_eq!(continue_at(&between), Some(1));
+        assert_eq!(continue_at(&[c("a", true, 0, true)]), None);
+        assert_eq!(continue_at(&[c("a", false, 0, false)]), None);
+
+        let mixed = [
+            c("a", true, 0, false),
+            c("b", false, 0, false),
+            c("c", true, 0, false),
+        ];
+        assert_eq!(chapters_from(&mixed, 0), ["a", "c"]);
+        assert_eq!(
+            chapters_from(&mixed, 1),
+            ["b", "c"],
+            "keeps the one asked for"
+        );
+        assert_eq!(
+            chapters_line(&mixed),
+            "3 chapters, 1 locked until you buy the book in Spotify"
+        );
     }
 }

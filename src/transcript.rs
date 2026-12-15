@@ -28,6 +28,10 @@ struct FeedItem {
 
 /// The episode's published transcript, or its notes if there isn't one.
 pub async fn fetch(episode: &Track) -> Result<Lyrics> {
+    // Books have no transcripts, so don't send their names anywhere.
+    if episode.is_chapter() {
+        return Ok(notes(episode));
+    }
     match published(episode).await {
         Ok(Some(t)) => return Ok(t),
         Ok(None) => {}
@@ -41,6 +45,12 @@ fn notes(episode: &Track) -> Lyrics {
     let lines: Vec<String> = episode
         .description
         .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .or_else(|| {
+            // Chapters rarely have their own description; show the book's.
+            let book = episode.show.as_ref().filter(|_| episode.is_chapter())?;
+            book.description.as_deref()
+        })
         .unwrap_or_default()
         .lines()
         .map(clean)

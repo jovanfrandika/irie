@@ -85,6 +85,8 @@ impl User {
 pub struct Named {
     pub name: String,
     pub uri: String,
+    /// Podcasts and audiobooks only.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -137,7 +139,17 @@ pub struct Image {
     pub width: Option<u32>,
 }
 
-/// A track or a podcast episode.
+fn saved_book(mut v: Value) -> Option<Audiobook> {
+    let v = match v.get_mut("audiobook") {
+        Some(b) => b.take(),
+        None => v,
+    };
+    serde_json::from_value(v)
+        .ok()
+        .filter(|b: &Audiobook| !b.id.is_empty())
+}
+
+/// A track, a podcast episode or an audiobook chapter.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Track {
@@ -155,6 +167,10 @@ pub struct Track {
     pub release_date: Option<String>,
     pub resume_point: Option<ResumePoint>,
     pub images: Vec<Image>,
+    pub is_playable: Option<bool>,
+    /// Set by irie on chapters it loaded from an audiobook.
+    #[serde(skip)]
+    pub chapter: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -162,6 +178,48 @@ pub struct Track {
 pub struct ResumePoint {
     pub fully_played: bool,
     pub resume_position_ms: u64,
+}
+
+/// An audiobook. Spotify treats it as a show whose chapters are episodes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Audiobook {
+    pub id: String,
+    pub name: String,
+    pub uri: String,
+    pub authors: Vec<Person>,
+    pub narrators: Vec<Person>,
+    pub description: Option<String>,
+    pub total_chapters: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Person {
+    pub name: String,
+}
+
+impl Audiobook {
+    pub fn author_line(&self) -> String {
+        names(&self.authors)
+    }
+    pub fn narrator_line(&self) -> String {
+        names(&self.narrators)
+    }
+}
+
+/// The first few names; full-cast recordings list dozens.
+fn names(people: &[Person]) -> String {
+    let mut s = people
+        .iter()
+        .take(3)
+        .map(|p| p.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if people.len() > 3 {
+        s.push_str(" and others");
+    }
+    s
 }
 
 /// A podcast.
@@ -178,6 +236,22 @@ pub struct Show {
 impl Track {
     pub fn is_episode(&self) -> bool {
         self.show.is_some() || self.uri.starts_with("spotify:episode:")
+    }
+
+    /// An audiobook chapter. Playback reports these as plain episodes, but
+    /// every book's description opens with its authors.
+    pub fn is_chapter(&self) -> bool {
+        self.chapter
+            || self
+                .show
+                .as_ref()
+                .and_then(|s| s.description.as_deref())
+                .is_some_and(|d| d.trim_start().starts_with("Author(s):"))
+    }
+
+    /// Spotify won't play this chapter on this account (usually: not bought).
+    pub fn is_locked(&self) -> bool {
+        self.is_chapter() && self.is_playable == Some(false)
     }
 
     /// The smallest cover image: plenty for picking colors.
@@ -312,6 +386,7 @@ pub struct SearchResults {
     pub playlists: Option<Paging<Playlist>>,
     pub shows: Option<Paging<Show>>,
     pub episodes: Option<Paging<Track>>,
+    pub audiobooks: Option<Paging<Audiobook>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,13 +772,44 @@ impl Api {
             e.show = Some(Named {
                 name: show.name.clone(),
                 uri: show.uri.clone(),
+                description: None,
             });
         }
         Ok(eps)
     }
 
-    pub async fn play_episode(&self, device: Option<&str>, uri: &str, from_ms: u64) -> Result<()> {
-        let body = json!({ "uris": [uri], "position_ms": from_ms });
+    /// Audiobooks saved in Spotify.
+    pub async fn audiobooks(&self) -> Result<Vec<Audiobook>> {
+        // Accepts both bare books (as documented) and the `{"audiobook": …}`
+        // wrapper that Spotify's other saved lists use.
+        let saved: Vec<Value> = self.all_pages("/me/audiobooks?limit=50", 500).await?;
+        Ok(saved.into_iter().filter_map(saved_book).collect())
+    }
+
+    /// A book's chapters in order (with the book filled in on each).
+    pub async fn chapters(&self, book: &Audiobook) -> Result<Vec<Track>> {
+        let mut chapters: Vec<Track> = self
+            .all_pages(&format!("/audiobooks/{}/chapters?limit=50", book.id), 1000)
+            .await?;
+        for c in &mut chapters {
+            c.chapter = true;
+            c.show = Some(Named {
+                name: book.name.clone(),
+                uri: book.uri.clone(),
+                description: book.description.clone(),
+            });
+        }
+        Ok(chapters)
+    }
+
+    /// Play episodes or chapters in order, the first one from `from_ms`.
+    pub async fn play_episodes(
+        &self,
+        device: Option<&str>,
+        uris: &[String],
+        from_ms: u64,
+    ) -> Result<()> {
+        let body = json!({ "uris": uris, "position_ms": from_ms });
         self.send(
             Method::PUT,
             &Self::with_device("/me/player/play", device),
@@ -715,7 +821,7 @@ impl Api {
 
     pub async fn search(&self, q: &str) -> Result<SearchResults> {
         self.get(&format!(
-            "/search?q={}&type=track,artist,album,playlist,show,episode&limit=10",
+            "/search?q={}&type=track,artist,album,playlist,show,episode,audiobook&limit=10",
             enc(q)
         ))
         .await

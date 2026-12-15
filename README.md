@@ -7,7 +7,7 @@ read time-synced lyrics and check your profile and stats without leaving the
 terminal.
 
 ```
- irie    1 Now Playing │ 2 Library │ 3 Search │ 4 Queue │ 5 Profile │ 6 Podcasts   ♪ irie
+ irie    1 Profile │ 2 Now Playing │ 3 Library │ 4 Search │ 5 Queue │ 6 Podcasts │ 7 Audiobooks   ♪ irie
 ╭ Now Playing · spectrum ───────────────────────────────────────────────────────────────╮
 │                                  Three Little Birds                                   │
 │                                Bob Marley & The Wailers                               │
@@ -37,6 +37,12 @@ terminal.
   Now Playing shows an episode's transcript if the podcast publishes one in
   its feed, following the audio when it's timed, or the episode notes if not.
   To find the feed, irie sends the show's name to Apple's podcast directory.
+- **Audiobooks**: the books saved in your Spotify library, or any you find with
+  `/`, with progress, resume and `P` to continue a book. Chapters Spotify won't
+  play on your account are marked as locked.
+- **Play history to playlist**: irie keeps a list of the songs you play, and `S`
+  saves a stretch of time (say, `yesterday 20:00` to `23:00`) as a new playlist
+  or adds it to one of yours. See [Play history](#play-history).
 - **Touch Bar** (MacBook Pro with a Touch Bar): previous, play/pause, stop,
   next and repeat buttons, `T` and `V` buttons to switch the theme and the
   visualizer style, and a visualizer strip that moves with the music in the
@@ -123,7 +129,7 @@ irie logout
 
 | Key | Action |
 | --- | --- |
-| `1`–`6`, `tab` | switch view |
+| `1`–`7`, `tab` | switch view |
 | `space` | play / pause |
 | `n` / `p` | next / previous |
 | `←` `→` (or `,` `.`) | seek 10 s |
@@ -138,7 +144,8 @@ irie logout
 | `enter` | play / open |
 | `a` | add to queue |
 | `A` / `B` | go to the track's artist / album |
-| `P` | play the whole page (album, artist, playlist) |
+| `P` | play the whole page (album, artist, playlist), or continue an audiobook |
+| `S` | save songs you played as a playlist |
 | `esc` | back |
 | `t` | (Profile) change time range |
 | `?` | help |
@@ -196,6 +203,29 @@ Web Playback SDK in a hidden system web view, from
 `https://irie.frandika.com/player`. It has no window or Dock icon, and it exits
 when irie exits.
 
+## Play history
+
+Spotify only tells apps about your last 50 plays, so while irie is open it
+copies them every 20 minutes into `history.jsonl`, next to `config.toml`. This
+includes songs played on your other devices. The file stays on your computer.
+
+Press `S` in irie, or use the command line:
+
+```sh
+irie history                                          # songs played today
+irie history --from "yesterday 20:00" --to 23:00
+irie history save "Friday night" --from 21:00 --to 02:00
+irie history sync                                     # copy new plays now
+irie history clear                                    # delete the record
+```
+
+Times can be `14:00`, `today`, `yesterday 20:00`, `3h` (ago), `2026-12-10` or
+`2026-12-10 20:00`. If you own a playlist with that name, the songs it doesn't
+have yet are added to it; otherwise irie creates a private one.
+
+If you play more than 50 songs while irie is closed, the older ones are missed.
+Podcasts and audiobooks aren't recorded. To turn it off, set `history = false`.
+
 ## Notes and limitations
 
 - **Visualizer**: Spotify no longer offers audio analysis to third-party apps,
@@ -207,7 +237,10 @@ when irie exits.
   Recording → System Audio Recording Only.
 - **Podcast transcripts**: Spotify's API has none, and many podcasts don't
   publish one. Ads that Spotify or the host inserts can shift the timing.
-- **Audiobooks**: not supported yet; Spotify limits playback by region.
+- **Audiobooks**: Spotify only plays chapters you've bought or that your plan
+  includes, plus some samples. irie can't unlock the rest. Press `enter` twice
+  on a locked chapter to try it anyway. There are no transcripts, so Now
+  Playing shows the book's description.
 - **Jam**: Spotify has no public API for Jams, so irie doesn't support them.
   Start a Jam from the Spotify app; its queue shows up in irie.
 - **Linux**: Linux's web views can't play Spotify's protected audio, so there
@@ -228,7 +261,7 @@ cargo clippy --all-targets -- -D warnings
 Code map: `webplayer.rs` / `webhost.rs` (the web player and its helper) ·
 `capture.rs` (Core Audio tap) · `tap.rs` + `visualizer.rs` (audio buffer, FFT) ·
 `api.rs` (Web API) · `app.rs` (state + input) · `ui.rs` (rendering) ·
-`auth.rs` / `oauth.rs` (login) · `lyrics.rs` · `transcript.rs` · `touchbar.rs` · `theme.rs`.
+`auth.rs` / `oauth.rs` (login) · `lyrics.rs` · `transcript.rs` · `history.rs` · `touchbar.rs` · `theme.rs`.
 
 ## License
 

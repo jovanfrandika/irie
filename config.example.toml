@@ -9,5 +9,6 @@ device_name = "irie"     # name shown in Spotify's device lists
 autoconnect = true       # take over playback on start if nothing is playing
 theme = "dark"           # dark, light, halftone-dark, halftone-light, ember, ocean, forest, sakura, auto (T cycles)
 touch_bar = true         # controls + visualizer on the MacBook Touch Bar
+history = true           # remember played songs in history.jsonl, on this computer only (S saves them as a playlist)
 oauth_port = 8989        # local port irie listens on for the login
 # player_url = "https://irie.frandika.com/player"

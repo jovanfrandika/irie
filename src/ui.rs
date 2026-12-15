@@ -85,6 +85,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let tab = app.tab;
     if tab != Tab::Library
         && tab != Tab::Podcasts
+        && tab != Tab::Audiobooks
         && let Some(page) = app.pages.get_mut(&tab).and_then(|v| v.last_mut())
     {
         draw_page(f, page, cur.as_deref(), body);
@@ -100,6 +101,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Tab::Queue => draw_queue(f, app, body),
         Tab::Profile => draw_profile(f, app, body),
         Tab::Podcasts => draw_podcasts(f, app, body),
+        Tab::Audiobooks => draw_audiobooks(f, app, body),
     }
     draw_player(f, app, player);
     draw_footer(f, app, footer);
@@ -222,34 +224,6 @@ fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let [logo, tabs, dev] = Layout::horizontal([
-        Constraint::Length(8),
-        Constraint::Min(10),
-        Constraint::Length(28),
-    ])
-    .areas(area);
-    f.render_widget(
-        Line::from(vec![
-            Span::styled(" i", Style::new().fg(th().accent).bold()),
-            Span::styled("r", Style::new().fg(th().gold).bold()),
-            Span::styled("i", Style::new().fg(th().red).bold()),
-            Span::styled("e ", Style::new().fg(th().accent).bold()),
-        ]),
-        logo,
-    );
-    let titles = Tab::ALL
-        .iter()
-        .enumerate()
-        .map(|(i, t)| format!("{} {}", i + 1, t.title()));
-    let idx = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
-    f.render_widget(
-        Tabs::new(titles)
-            .select(idx)
-            .style(Style::new().fg(th().dim))
-            .highlight_style(Style::new().fg(th().accent).bold().underlined())
-            .divider(Span::styled("│", Style::new().fg(th().faint))),
-        tabs,
-    );
     let device = app.playback.as_ref().and_then(|p| p.device.as_ref());
     let (txt, color) = match (device, &app.engine_error) {
         (_, Some(_)) => ("web player offline".to_string(), th().red),
@@ -261,6 +235,48 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
         (None, _) => ("no active device".to_string(), th().dim),
     };
+    let dev_width = (Line::from(txt.as_str()).width() as u16).min(28);
+    let [logo, tabs, dev] = Layout::horizontal([
+        Constraint::Length(8),
+        Constraint::Min(10),
+        Constraint::Length(dev_width),
+    ])
+    .areas(area);
+    f.render_widget(
+        Line::from(vec![
+            Span::styled(" i", Style::new().fg(th().accent).bold()),
+            Span::styled("r", Style::new().fg(th().gold).bold()),
+            Span::styled("i", Style::new().fg(th().red).bold()),
+            Span::styled("e ", Style::new().fg(th().accent).bold()),
+        ]),
+        logo,
+    );
+    // Full titles if they fit, then short ones, then only the open tab's.
+    let style = |pick: &dyn Fn(Tab) -> &'static str| -> Vec<String> {
+        Tab::ALL
+            .iter()
+            .map(|t| {
+                format!("{} {}", t.number(), pick(*t))
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    };
+    // Each title has a space either side, and a divider between.
+    let fits = |t: &[String]| t.iter().map(|s| s.len() + 3).sum::<usize>() <= tabs.width as usize;
+    let titles = [style(&Tab::title), style(&Tab::short_title)]
+        .into_iter()
+        .find(|t| fits(t))
+        .unwrap_or_else(|| style(&|t| if t == app.tab { t.short_title() } else { "" }));
+    let idx = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
+    f.render_widget(
+        Tabs::new(titles)
+            .select(idx)
+            .style(Style::new().fg(th().dim))
+            .highlight_style(Style::new().fg(th().accent).bold().underlined())
+            .divider(Span::styled("│", Style::new().fg(th().faint))),
+        tabs,
+    );
     f.render_widget(
         Line::from(vec![Span::styled(txt, Style::new().fg(color))]).alignment(Alignment::Right),
         dev,
@@ -269,7 +285,9 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     let text = app.showing_text();
-    let mode = if text && app.playing_episode() {
+    let mode = if text && app.playing_chapter() {
+        "audiobook"
+    } else if text && app.playing_episode() {
         "podcast"
     } else if text {
         "lyrics"
@@ -297,6 +315,8 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                         .and_then(|a| a.release_date.as_deref())
                         .map(|d| &d[..d.len().min(4)]);
                     match year {
+                        // Chapters carry the book's release date; not worth a line.
+                        _ if t.is_chapter() => String::new(),
                         _ if t.is_episode() => t.release_date.clone().unwrap_or_default(),
                         Some(y) if !y.is_empty() => format!("{album} · {y}"),
                         _ => album.to_string(),
@@ -449,7 +469,10 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
         return f.render_widget(note("Play something to see its lyrics."), area);
     };
     let episode = track.is_episode();
-    let looking = if episode {
+    let chapter = track.is_chapter();
+    let looking = if chapter {
+        "Loading…"
+    } else if episode {
         "Looking for a transcript…"
     } else {
         "Looking up lyrics…"
@@ -545,7 +568,11 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
         Lyrics::Notes(lines) => {
             let mut out = vec![
                 Line::from(Span::styled(
-                    "No published transcript. Episode notes (↑ ↓ to scroll):",
+                    if chapter {
+                        "Audiobooks have no transcript. About this book (↑ ↓ to scroll):"
+                    } else {
+                        "No published transcript. Episode notes (↑ ↓ to scroll):"
+                    },
                     Style::new().fg(th().dim),
                 )),
                 Line::from(""),
@@ -556,11 +583,19 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                 Paragraph::new(out).alignment(align).scroll((top, 0)),
                 column,
             );
-            "notes: Spotify"
+            if chapter {
+                "description: Spotify"
+            } else {
+                "notes: Spotify"
+            }
         }
         Lyrics::Instrumental => {
             f.render_widget(note("♪ Instrumental"), column);
             "lyrics: lrclib.net"
+        }
+        Lyrics::NotFound if chapter => {
+            f.render_widget(note("Spotify has no description of this book."), column);
+            ""
         }
         Lyrics::NotFound if episode => {
             f.render_widget(note("No transcript or notes for this episode."), column);
@@ -768,48 +803,115 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_podcasts(f: &mut Frame, app: &mut App, area: Rect) {
+    let list = app.shows.as_ref().map(|shows| {
+        shows
+            .iter()
+            .map(|s| (s.name.clone(), s.publisher.clone()))
+            .collect()
+    });
+    draw_saved(
+        f,
+        app,
+        area,
+        Tab::Podcasts,
+        list,
+        Saved {
+            empty: " No podcasts yet. Follow some in Spotify, or find one with /.",
+            page: "Episodes",
+            hints: &[
+                "Enter  open podcast",
+                "R      refresh",
+                "/      find new podcasts",
+            ],
+        },
+    );
+}
+
+fn draw_audiobooks(f: &mut Frame, app: &mut App, area: Rect) {
+    let list = app.books.as_ref().map(|books| {
+        books
+            .iter()
+            .map(|b| (b.name.clone(), b.author_line()))
+            .collect()
+    });
+    draw_saved(
+        f,
+        app,
+        area,
+        Tab::Audiobooks,
+        list,
+        Saved {
+            empty: " No audiobooks yet. Save some in Spotify, or find one with /.",
+            page: "Chapters",
+            hints: &[
+                "Enter  open audiobook",
+                "R      refresh",
+                "/      find audiobooks",
+                "",
+                "Spotify only plays chapters you've bought or your plan",
+                "includes, plus samples. irie marks the rest as locked.",
+            ],
+        },
+    );
+}
+
+struct Saved {
+    empty: &'static str,
+    page: &'static str,
+    hints: &'static [&'static str],
+}
+
+/// Saved shows or books (name, by whom) on the left, the open one on the right.
+fn draw_saved(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    tab: Tab,
+    list: Option<Vec<(String, String)>>,
+    text: Saved,
+) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(32), Constraint::Min(20)]).areas(area);
-    let focus_left = app.page().is_none();
-    let shows = app.shows.as_deref().unwrap_or_default();
-    let mut lb = block(format!("Podcasts ({})", shows.len()));
-    if focus_left {
+    let loading = list.is_none();
+    let list = list.unwrap_or_default();
+    let mut lb = block(format!("{} ({})", tab.title(), list.len()));
+    if app.page().is_none() {
         lb = lb.border_style(Style::new().fg(th().accent));
     }
-    if shows.is_empty() {
-        let text = if app.shows.is_none() {
-            " Loading…"
-        } else {
-            " No podcasts yet. Follow some in Spotify, or find one with /."
-        };
+    if list.is_empty() {
+        let text = if loading { " Loading…" } else { text.empty };
         let p = Paragraph::new(text).fg(th().dim).wrap(Wrap { trim: false });
         f.render_widget(p.block(lb), left);
     } else {
-        let rows = shows.iter().map(|s| {
+        let rows = list.into_iter().map(|(name, by)| {
             Row::new(vec![Line::from(vec![
-                Span::styled(s.name.clone(), Style::new().fg(th().fg)),
-                Span::styled(format!("  {}", s.publisher), Style::new().fg(th().dim)),
+                Span::styled(name, Style::new().fg(th().fg)),
+                Span::styled(format!("  {by}"), Style::new().fg(th().dim)),
             ])])
         });
         let t = Table::new(rows, [Constraint::Min(5)])
             .block(lb)
             .row_highlight_style(highlight());
-        f.render_stateful_widget(t, left, &mut app.shows_state);
+        let state = match tab {
+            Tab::Audiobooks => &mut app.books_state,
+            _ => &mut app.shows_state,
+        };
+        f.render_stateful_widget(t, left, state);
     }
 
     let cur = current_uri(app);
-    match app.pages.get_mut(&Tab::Podcasts).and_then(|v| v.last_mut()) {
+    match app.pages.get_mut(&tab).and_then(|v| v.last_mut()) {
         Some(page) => draw_page(f, page, cur.as_deref(), right),
         None => {
-            let hint = |s: &'static str| Line::from(Span::styled(s, Style::new().fg(th().dim)));
-            let p = Paragraph::new(vec![
-                Line::from(""),
-                hint("Enter  open podcast"),
-                hint("R      refresh"),
-                hint("/      find new podcasts"),
-            ])
-            .alignment(Alignment::Center)
-            .block(block("Episodes"));
+            let mut lines = vec![Line::from("")];
+            lines.extend(
+                text.hints
+                    .iter()
+                    .map(|s| Line::from(Span::styled(*s, Style::new().fg(th().dim)))),
+            );
+            let p = Paragraph::new(lines)
+                .alignment(Alignment::Center)
+                .block(block(text.page));
             f.render_widget(p, right);
         }
     }
@@ -857,7 +959,9 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         Item::Track(t) => {
             n += 1;
             let playing = current == Some(t.uri.as_str());
-            let show_page = page.kind == PageKind::Show;
+            let book = page.kind == PageKind::Book;
+            let show_page = book || page.kind == PageKind::Show;
+            let locked = t.is_locked();
             let num = if playing {
                 Span::styled("♪", Style::new().fg(th().accent))
             } else {
@@ -867,10 +971,14 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
                 Cell::from(num),
                 Cell::from(t.name.clone()).style(if playing {
                     Style::new().fg(th().accent).bold()
+                } else if locked {
+                    Style::new().fg(th().dim)
                 } else {
                     Style::new().fg(th().fg)
                 }),
-                Cell::from(if show_page {
+                Cell::from(if book {
+                    String::new()
+                } else if show_page {
                     t.release_date.clone().unwrap_or_default()
                 } else {
                     t.artist_line()
@@ -878,6 +986,7 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
                 .style(Style::new().fg(th().muted)),
                 Cell::from(if show_page {
                     match &t.resume_point {
+                        _ if locked => "locked".to_string(),
                         Some(r) if r.fully_played => "played".to_string(),
                         _ if t.resume_ms() > 0 => format!(
                             "{} left",
@@ -923,6 +1032,8 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         ]
     } else if page.kind == PageKind::Show {
         vec!["#", "Episode", "Released", "Progress", "Time"]
+    } else if page.kind == PageKind::Book {
+        vec!["#", "Chapter", "", "Progress", "Time"]
     } else {
         vec![
             "#",
@@ -937,11 +1048,11 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         ]
     };
     // Episode titles are long; their other columns are short and fixed.
-    let widths = if page.kind == PageKind::Show {
+    let widths = if matches!(page.kind, PageKind::Show | PageKind::Book) {
         [
             Constraint::Length(4),
             Constraint::Min(8),
-            Constraint::Length(10),
+            Constraint::Length(if page.kind == PageKind::Book { 0 } else { 10 }),
             Constraint::Length(13),
             Constraint::Length(7),
         ]
@@ -995,7 +1106,13 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.search_results.iter().map(|it| {
         let (kind, color, name, sub, extra) = match it {
             Item::Track(t) => (
-                if t.is_episode() { "episode" } else { "track" },
+                if t.is_chapter() {
+                    "chapter"
+                } else if t.is_episode() {
+                    "episode"
+                } else {
+                    "track"
+                },
                 th().accent,
                 t.name.clone(),
                 t.artist_line(),
@@ -1043,6 +1160,15 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
                 s.name.clone(),
                 s.publisher.clone(),
                 format!("{} eps", s.total_episodes),
+            ),
+            Item::Book(b) => (
+                "audiobook",
+                th().gold,
+                b.name.clone(),
+                b.author_line(),
+                b.total_chapters
+                    .map(|n| format!("{n} ch"))
+                    .unwrap_or_default(),
             ),
             Item::Liked => ("", th().dim, String::new(), String::new(), String::new()),
         };
@@ -1332,7 +1458,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("v", "visual"),
             (
                 "L",
-                if app.playing_episode() {
+                if app.playing_chapter() {
+                    "about"
+                } else if app.playing_episode() {
                     "transcript"
                 } else {
                     "lyrics"
@@ -1346,7 +1474,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("a", "queue"),
             ("esc", "back"),
         ],
-        Tab::Podcasts => &[("enter", "open"), ("R", "refresh"), ("/", "find")],
+        _ if app.page().is_some_and(|p| p.kind == PageKind::Book) => &[
+            ("enter", "play/resume"),
+            ("P", "continue book"),
+            ("a", "queue"),
+            ("esc", "back"),
+        ],
+        Tab::Podcasts | Tab::Audiobooks => &[("enter", "open"), ("R", "refresh"), ("/", "find")],
         _ if app.page().is_some() => &[
             ("enter", "play/open"),
             ("P", "play all"),
@@ -1381,7 +1515,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 fn draw_help(f: &mut Frame) {
     let rows = [
         ("Global", ""),
-        ("1-6 / tab", "switch view"),
+        ("1-7 / tab", "switch view"),
         ("space", "play / pause"),
         ("n / p", "next / previous track"),
         ("← → , .", "seek 10s"),
@@ -1458,6 +1592,7 @@ mod tests {
             show: Some(Named {
                 name: "Tea Talk".into(),
                 uri: "spotify:show:1".into(),
+                ..Default::default()
             }),
             release_date: Some("2026-12-01".into()),
             resume_point: Some(ResumePoint {
@@ -1536,6 +1671,96 @@ mod tests {
         )));
         assert!(!app.showing_text(), "L switches to the visualizer");
         assert!(!app.show_lyrics, "songs keep their own setting");
+    }
+
+    #[tokio::test]
+    async fn audiobooks_mark_locked_chapters_and_describe_the_book() {
+        use crate::api::{Audiobook, Named, Person};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        // As playback reports a chapter: an episode of a "show".
+        let chapter = |n: u32, playable: bool| Track {
+            name: format!("Chapter {n}"),
+            uri: format!("spotify:episode:{n}"),
+            duration_ms: 600_000,
+            is_playable: Some(playable),
+            show: Some(Named {
+                name: "The Tea Book".into(),
+                uri: "spotify:show:b".into(),
+                description: Some("Author(s): Ann Lee\nA book about tea.".into()),
+            }),
+            ..Default::default()
+        };
+        app.on_msg(Msg::Books(vec![Audiobook {
+            name: "The Tea Book".into(),
+            uri: "spotify:show:b".into(),
+            authors: vec![Person {
+                name: "Ann Lee".into(),
+            }],
+            ..Default::default()
+        }]));
+        app.tab = Tab::Audiobooks;
+        app.pages.entry(Tab::Audiobooks).or_default().push(Page {
+            kind: PageKind::Book,
+            key: "spotify:show:b".into(),
+            title: "The Tea Book".into(),
+            subtitle: "by Ann Lee".into(),
+            rows: vec![
+                Item::Track(chapter(1, false)),
+                Item::Track(chapter(2, true)),
+            ],
+            state: TableState::default().with_selected(Some(0)),
+            loading: false,
+        });
+        let screen = |app: &mut App, w, h| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let text: String = (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect();
+            if std::env::var_os("IRIE_DUMP").is_some() {
+                println!("{text}");
+            }
+            text
+        };
+        let s = screen(&mut app, 130, 20);
+        assert!(
+            s.contains("7 Audiobooks") && s.contains("Audiobooks (1)") && s.contains("AUDIOBOOK "),
+            "{s}"
+        );
+        assert_eq!(s.matches("locked").count(), 1, "{s}");
+        assert!(screen(&mut app, 100, 20).contains("7 Books"));
+        assert!(screen(&mut app, 60, 20).contains("6 │ 7 Books"));
+
+        // A locked chapter explains itself instead of playing.
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(screen(&mut app, 130, 20).contains("need to buy this book"));
+
+        let playing = chapter(2, true);
+        let about = crate::transcript::fetch(&playing).await.unwrap();
+        app.lyrics.insert(playing.uri.clone(), Some(about));
+        app.on_msg(Msg::Playback(Some(PlaybackState {
+            item: Some(playing),
+            ..Default::default()
+        })));
+        app.tab = Tab::Now;
+        app.status = None;
+        let s = screen(&mut app, 100, 24);
+        assert!(
+            s.contains("Now Playing · audiobook") && s.contains("A book about tea."),
+            "{s}"
+        );
     }
 
     #[tokio::test]
@@ -1671,6 +1896,7 @@ mod tests {
             artists: vec![Named {
                 name: "Bob Marley".into(),
                 uri: "spotify:artist:b".into(),
+                ..Default::default()
             }],
             album: Some(album.clone()),
             ..Default::default()
