@@ -403,7 +403,8 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                     (i as f64, (s[idx] as f64 * 2.5).clamp(-1.0, 1.0))
                 })
                 .collect();
-            let level = app.analyzer.level;
+            // A few color steps, not a new color for the whole wave each frame.
+            let color = rasta((app.analyzer.level * 8.0).round() / 8.0);
             let canvas = Canvas::default()
                 .background_color(th().bg)
                 .marker(Marker::Braille)
@@ -416,11 +417,19 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                             y1: w[0].1,
                             x2: w[1].0,
                             y2: w[1].1,
-                            color: rasta(level),
+                            color,
                         });
                     }
                 });
             f.render_widget(canvas, viz);
+            // Give the gaps the wave's color too: it can't be seen there, and
+            // terminals then needn't be sent a color change at every edge.
+            let buf = f.buffer_mut();
+            for pos in viz.positions() {
+                if let Some(c) = buf.cell_mut(pos) {
+                    c.set_fg(color);
+                }
+            }
         }
     }
 }
@@ -1440,6 +1449,14 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    if let Some(typed) = &app.volume_input {
+        let line = Line::from(vec![
+            Span::styled(" Volume (0-100): ", Style::new().fg(th().accent)),
+            Span::styled(format!("{typed}▏"), Style::new().fg(th().strong)),
+            Span::styled("  enter to set, esc to cancel", Style::new().fg(th().dim)),
+        ]);
+        return f.render_widget(line, area);
+    }
     if let Some((msg, err, _)) = &app.status {
         let style = if *err {
             Style::new().fg(th().red)
@@ -1519,7 +1536,9 @@ fn draw_help(f: &mut Frame) {
         ("space", "play / pause"),
         ("n / p", "next / previous track"),
         ("← → , .", "seek 10s"),
-        ("+ / -", "volume"),
+        ("+ / -", "volume by 5"),
+        ("[ / ]", "volume by 1"),
+        ("V", "type an exact volume"),
         ("s / r", "shuffle / repeat"),
         ("d", "pick a playback device"),
         ("v", "cycle visualizer style"),
@@ -2152,5 +2171,92 @@ mod tests {
         assert!(screen(&mut app).contains("3 songs, 9:00"));
         app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(app.save_form.is_none());
+    }
+
+    /// `cargo test --release frame_cost -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn frame_cost() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        struct Count(Rc<Cell<usize>>);
+        impl std::io::Write for Count {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.set(self.0.get() + b.len());
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        app.on_msg(Msg::Playback(Some(PlaybackState {
+            is_playing: false,
+            item: Some(Track {
+                name: "Song".into(),
+                uri: "spotify:track:1".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+        app.tab = Tab::Now;
+        // Kick drum at 120 bpm under a chord with some noise.
+        let (rate, size) = (48_000.0f32, crate::visualizer::FFT_SIZE);
+        let mut seed = 1u32;
+        let signal: Vec<f32> = (0..(rate * 11.0) as usize)
+            .map(|i| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let t = i as f32 / rate;
+                let k = t % 0.5;
+                let tau = std::f32::consts::TAU;
+                0.5 * (-k * 18.0).exp() * (tau * 60.0 * k).sin()
+                    + 0.1 * (tau * 440.0 * t).sin() * (1.0 + (t * 5.0).sin())
+                    + 0.08 * (-((t % 0.25) * 20.0)).exp() * (seed as f32 / u32::MAX as f32 - 0.5)
+            })
+            .collect();
+        for theme in crate::theme::ThemeName::ALL {
+            for mode in [Mode::Bars, Mode::Mirror, Mode::Wave] {
+                crate::theme::set(theme);
+                app.viz_mode = mode;
+                app.analyzer = Default::default();
+                app.analyzer.sample_rate = rate;
+                let bytes = Rc::new(Cell::new(0));
+                let mut term = Terminal::with_options(
+                    ratatui::backend::CrosstermBackend::new(Count(bytes.clone())),
+                    ratatui::TerminalOptions {
+                        viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 200, 50)),
+                    },
+                )
+                .unwrap();
+                let (mut spent, mut worst) = (std::time::Duration::ZERO, 0);
+                for n in 0..300 {
+                    let end = size + n * 1600;
+                    app.analyzer
+                        .samples
+                        .copy_from_slice(&signal[end - size..end]);
+                    let before = bytes.get();
+                    let at = std::time::Instant::now();
+                    app.analyzer.update(app.viz_bands, true);
+                    crate::theme::tick(app.analyzer.pulse);
+                    term.draw(|f| draw(f, &mut app)).unwrap();
+                    spent += at.elapsed();
+                    if n > 0 {
+                        worst = worst.max(bytes.get() - before);
+                    }
+                }
+                println!(
+                    "{:15} {:12} {:5} us/frame {:6} bytes/frame, worst {:6}",
+                    theme.label(),
+                    mode.label(),
+                    spent.as_micros() / 300,
+                    bytes.get() / 300,
+                    worst
+                );
+            }
+        }
+        crate::theme::set(crate::theme::ThemeName::Dark);
     }
 }

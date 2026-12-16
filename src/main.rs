@@ -26,6 +26,7 @@ use auth::Auth;
 use clap::{Parser, Subcommand};
 use config::{Config, Paths};
 use crossterm::event::EventStream;
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +50,11 @@ enum Cmd {
     Play { query: Vec<String> },
     /// Pause playback
     Pause,
+    /// Show the volume, or set it: 37, +5 or -3
+    Volume {
+        #[arg(allow_hyphen_values = true)]
+        level: Option<String>,
+    },
     /// Skip to the next track
     Next,
     /// Go back to the previous track
@@ -226,6 +232,21 @@ async fn command(cmd: Cmd, api: &Api) -> Result<()> {
             print_track(t);
         }
         Cmd::Pause => api.pause().await.map_err(no_device_hint)?,
+        Cmd::Volume { level } => {
+            let device = api.playback().await?.and_then(|p| p.device);
+            let now = device
+                .ok_or_else(|| anyhow::anyhow!("nothing is playing; start irie or Spotify first"))?
+                .volume_percent
+                .ok_or_else(|| anyhow::anyhow!("this device doesn't let apps change its volume"))?;
+            match level {
+                None => println!("{now}%"),
+                Some(l) => {
+                    let v = parse_volume(&l, now)?;
+                    api.volume(v).await.map_err(no_device_hint)?;
+                    println!("{v}%");
+                }
+            }
+        }
         Cmd::Next => api.next().await.map_err(no_device_hint)?,
         Cmd::Prev => api.previous().await.map_err(no_device_hint)?,
         Cmd::Queue { action: None } => {
@@ -414,7 +435,11 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
                 _ = frame.tick() => {
                     let bands = app.viz_bands;
                     app.on_tick(bands);
+                    // Shown all at once by terminals that support it, so a
+                    // slow one never displays half a frame.
+                    crossterm::queue!(std::io::stdout(), BeginSynchronizedUpdate)?;
                     terminal.draw(|f| ui::draw(f, &mut app))?;
+                    crossterm::execute!(std::io::stdout(), EndSynchronizedUpdate)?;
                 }
                 _ = poll.tick() => app.poll(),
             }
@@ -428,6 +453,20 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
         s.shutdown().await;
     }
     result
+}
+
+/// `37` sets the volume; `+5` and `-3` change it from `now`.
+fn parse_volume(s: &str, now: u32) -> Result<u8> {
+    let t = s.trim().trim_end_matches('%');
+    let bad = || anyhow::anyhow!("can't read \"{s}\"; try 37, +5 or -3");
+    let n: i64 = t.parse().map_err(|_| bad())?;
+    if t.starts_with(['+', '-']) {
+        return Ok((now as i64).saturating_add(n).clamp(0, 100) as u8);
+    }
+    if n > 100 {
+        anyhow::bail!("volume goes from 0 to 100");
+    }
+    Ok(n as u8)
 }
 
 /// `IRIE_LOG=debug` (or any env_logger filter) writes logs to irie's cache
@@ -462,4 +501,20 @@ fn init_logging(paths: &Paths, to_stderr: bool) {
         }
     }
     let _ = b.try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_volume;
+
+    #[test]
+    fn reads_volumes() {
+        assert_eq!(parse_volume("37", 50).unwrap(), 37);
+        assert_eq!(parse_volume("37%", 50).unwrap(), 37);
+        assert_eq!(parse_volume("+5", 50).unwrap(), 55);
+        assert_eq!(parse_volume("-3", 50).unwrap(), 47);
+        assert_eq!(parse_volume("+90", 50).unwrap(), 100);
+        assert!(parse_volume("101", 50).is_err());
+        assert!(parse_volume("loud", 50).is_err());
+    }
 }

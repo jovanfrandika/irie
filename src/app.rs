@@ -167,6 +167,8 @@ impl SaveForm {
 }
 
 pub enum Msg {
+    /// A volume request finished; `Some` says why it failed.
+    VolumeSent(Option<String>),
     /// Recorded plays, for the open form.
     Plays(Vec<Play>),
     /// A playlist was saved, or it failed (the form stays open).
@@ -250,6 +252,9 @@ pub struct App {
 
     pub devices: Option<(Vec<Device>, TableState)>,
     pub save_form: Option<SaveForm>,
+    /// Digits typed so far for an exact volume (`V`).
+    pub volume_input: Option<String>,
+    volume: VolumeControl,
     /// Where plays are recorded; `None` when history is off.
     pub history_file: Option<std::path::PathBuf>,
     last_history: Option<Instant>,
@@ -280,6 +285,42 @@ pub struct App {
     lyrics_failed: Option<String>,
     /// Lyrics per track URI; `None` while loading or after a failed lookup.
     pub lyrics: std::collections::HashMap<String, Option<crate::lyrics::Lyrics>>,
+}
+
+/// The volume the user last chose, and whether Spotify has been told.
+#[derive(Default)]
+struct VolumeControl {
+    device: Option<String>,
+    chosen: Option<(u8, Instant)>,
+    sending: Option<u8>,
+}
+
+impl VolumeControl {
+    const HOLD: Duration = Duration::from_secs(4);
+
+    /// Returns true if a request should start now.
+    fn choose(&mut self, v: u8) -> bool {
+        self.chosen = Some((v, Instant::now()));
+        self.sending.is_none()
+    }
+
+    fn start(&mut self) -> Option<u8> {
+        self.sending = self.chosen.map(|(v, _)| v);
+        self.sending
+    }
+
+    /// Returns true if the volume changed again while sending.
+    fn finish(&mut self) -> bool {
+        let sent = self.sending.take();
+        self.chosen.is_some_and(|(v, _)| Some(v) != sent)
+    }
+
+    /// The value to show instead of what Spotify reports, if still fresh.
+    fn held(&self) -> Option<u8> {
+        self.chosen
+            .filter(|(_, at)| self.sending.is_some() || at.elapsed() < Self::HOLD)
+            .map(|(v, _)| v)
+    }
 }
 
 /// "67 chapters", and how many of them Spotify won't play for you.
@@ -375,6 +416,8 @@ impl App {
             queue_state: TableState::default(),
             devices: None,
             save_form: None,
+            volume_input: None,
+            volume: VolumeControl::default(),
             history_file: None,
             last_history: None,
             status: None,
@@ -861,13 +904,65 @@ impl App {
     }
 
     fn change_volume(&mut self, delta: i16) {
+        // Without a known volume there's nothing to step from.
         let cur = self.volume_pct().unwrap_or(50) as i16;
-        let v = (cur + delta).clamp(0, 100) as u8;
-        if let Some(d) = self.playback.as_mut().and_then(|p| p.device.as_mut()) {
+        self.set_volume((cur + delta).clamp(0, 100) as u8);
+    }
+
+    fn set_volume(&mut self, v: u8) {
+        let Some(d) = self.playback.as_mut().and_then(|p| p.device.as_mut()) else {
+            return self.error("No active device; play something first");
+        };
+        if d.volume_percent.is_none() {
+            let name = d.name.clone();
+            return self.error(format!("{name} doesn't let apps change its volume"));
+        }
+        d.volume_percent = Some(v as u32);
+        self.volume.device = d.id.clone();
+        if self.volume.choose(v) {
+            self.send_volume();
+        }
+    }
+
+    /// One request at a time, always with the latest value, so quick presses
+    /// can't overtake each other.
+    fn send_volume(&mut self) {
+        let Some(v) = self.volume.start() else {
+            return;
+        };
+        let api = self.api.clone();
+        self.spawn(async move {
+            let error = api.volume(v).await.err().map(|e| format!("volume: {e:#}"));
+            if error.is_none() {
+                // Leave room for more presses to collect into the next one.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Ok(Msg::VolumeSent(error))
+        });
+    }
+
+    fn on_volume_sent(&mut self, error: Option<String>) {
+        if let Some(e) = error {
+            self.volume = VolumeControl::default();
+            self.error(e);
+            return self.refresh_playback();
+        }
+        if self.volume.finish() {
+            self.send_volume();
+        }
+    }
+
+    /// Spotify reports the old volume for a moment after a change; keep
+    /// showing the chosen one meanwhile.
+    fn keep_chosen_volume(&mut self) {
+        let Some(d) = self.playback.as_mut().and_then(|p| p.device.as_mut()) else {
+            return;
+        };
+        if d.id == self.volume.device
+            && let Some(v) = self.volume.held()
+        {
             d.volume_percent = Some(v as u32);
         }
-        let api = self.api.clone();
-        self.command("volume", async move { api.volume(v).await });
     }
 
     fn toggle_shuffle(&mut self) {
@@ -1370,6 +1465,7 @@ impl App {
                     self.text_scroll = 0;
                 }
                 self.playback = pb;
+                self.keep_chosen_volume();
                 self.playback_at = Instant::now();
                 self.pending_seek = None;
                 self.playback_loaded = true;
@@ -1377,6 +1473,7 @@ impl App {
                 self.load_lyrics();
                 self.load_cover();
             }
+            Msg::VolumeSent(error) => self.on_volume_sent(error),
             Msg::Lyrics { uri, lyrics } => {
                 if lyrics.is_none() {
                     // Failed lookup: forget it so the next track change retries.
@@ -1652,6 +1749,9 @@ impl App {
         if self.devices.is_some() {
             return self.on_devices_key(key);
         }
+        if self.volume_input.is_some() {
+            return self.on_volume_key(key);
+        }
 
         // Tab-specific keys first.
         if self.on_tab_key(key) {
@@ -1673,6 +1773,9 @@ impl App {
             KeyCode::Char(',') | KeyCode::Char('<') | KeyCode::Left => self.seek_by(-10_000),
             KeyCode::Char('+') | KeyCode::Char('=') => self.change_volume(5),
             KeyCode::Char('-') | KeyCode::Char('_') => self.change_volume(-5),
+            KeyCode::Char(']') => self.change_volume(1),
+            KeyCode::Char('[') => self.change_volume(-1),
+            KeyCode::Char('V') => self.volume_input = Some(String::new()),
             KeyCode::Char('s') => self.toggle_shuffle(),
             KeyCode::Char('r') => self.cycle_repeat(),
             KeyCode::Char('d') => self.open_devices(),
@@ -1959,6 +2062,28 @@ impl App {
         }
     }
 
+    fn on_volume_key(&mut self, key: KeyEvent) {
+        let Some(typed) = &mut self.volume_input else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char(c) if c.is_ascii_digit() && typed.len() < 3 => typed.push(c),
+            KeyCode::Backspace => {
+                typed.pop();
+            }
+            KeyCode::Enter => {
+                let v = typed.parse::<u8>();
+                self.volume_input = None;
+                match v {
+                    Ok(v) if v <= 100 => self.set_volume(v),
+                    Ok(_) | Err(_) => self.error("Volume goes from 0 to 100"),
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.volume_input = None,
+            _ => {}
+        }
+    }
+
     fn on_devices_key(&mut self, key: KeyEvent) {
         let Some((devs, st)) = &mut self.devices else {
             return;
@@ -1999,6 +2124,61 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn volume_never_jumps_back_to_an_old_value() {
+        use crate::api::Device;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let reported = |id: &str, v: u32| {
+            Msg::Playback(Some(PlaybackState {
+                device: Some(Device {
+                    id: Some(id.into()),
+                    volume_percent: Some(v),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        let press = |app: &mut App, keys: &str| {
+            for c in keys.chars() {
+                let code = if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                };
+                app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            }
+        };
+        app.on_msg(reported("a", 50));
+        press(&mut app, "+++");
+        assert_eq!(app.volume_pct(), Some(65));
+        assert_eq!(app.volume.sending, Some(55), "one request at a time");
+        app.on_msg(reported("a", 50));
+        assert_eq!(app.volume_pct(), Some(65), "ignores the stale report");
+        app.on_msg(Msg::VolumeSent(None));
+        assert_eq!(app.volume.sending, Some(65), "then straight to the latest");
+        app.on_msg(Msg::VolumeSent(None));
+        assert_eq!(app.volume.sending, None);
+        app.on_msg(reported("a", 55));
+        assert_eq!(app.volume_pct(), Some(65));
+
+        press(&mut app, "]]]");
+        assert_eq!(app.volume_pct(), Some(68));
+        press(&mut app, "[V37\n");
+        assert_eq!(app.volume_pct(), Some(37));
+        press(&mut app, "V101\n");
+        assert_eq!(app.volume_pct(), Some(37), "rejects more than 100");
+
+        // Another device has its own volume, and old choices expire.
+        app.on_msg(reported("b", 20));
+        assert_eq!(app.volume_pct(), Some(20));
+        app.volume.sending = None;
+        app.volume.chosen = Some((37, Instant::now() - Duration::from_secs(5)));
+        app.on_msg(reported("a", 80));
+        assert_eq!(app.volume_pct(), Some(80));
     }
 
     #[test]

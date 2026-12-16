@@ -133,7 +133,9 @@ irie logout
 | `space` | play / pause |
 | `n` / `p` | next / previous |
 | `←` `→` (or `,` `.`) | seek 10 s |
-| `+` / `-` | volume |
+| `+` / `-` | volume by 5% |
+| `[` / `]` | volume by 1% |
+| `V` | type an exact volume |
 | `s` / `r` | shuffle / cycle repeat |
 | `d` | choose playback device |
 | `v` | cycle visualizer style |
@@ -161,6 +163,7 @@ irie status                    # ▶ Song — Artist  [1:02 / 3:45]
 irie play                      # resume
 irie play redemption song      # search and play the top match
 irie pause | next | prev
+irie volume 37                 # or +5, -3; no number shows it
 irie queue                     # show the queue
 irie queue add is this love    # search and queue the top match
 irie me                        # profile + top artists/tracks

@@ -435,19 +435,20 @@ pub fn set_auto_palette(p: Palette) {
 
 /// Advance `auto` by one frame (~30 a second). `pulse` is 1 on a beat and
 /// falls to 0; it only lifts the accents, so nothing flashes.
+///
+/// Every new color means redrawing each cell that uses it, so both the beat
+/// and the fade move in a few steps rather than a little on every frame.
 pub fn tick(pulse: f32) {
     let mut s = STATE.write().unwrap();
     if s.name != ThemeName::Auto {
         return;
     }
     s.t = (s.t + 1.0 / 45.0).min(1.0);
-    let mut p = s.from.mix(&s.to, s.t);
-    let lift = 0.3 * pulse.clamp(0.0, 1.0);
-    let border = mix(mix(p.ink, p.bg, 0.7), p.accent, lift * 1.5);
+    let mut p = s.from.mix(&s.to, (s.t * 10.0).floor() / 10.0);
+    let lift = 0.3 * (pulse.clamp(0.0, 1.0) * 3.0).round() / 3.0;
     p.accent = mix(p.accent, p.ink, lift);
     p.gold = mix(p.gold, p.ink, lift);
     s.current = p.theme(ThemeName::Auto);
-    s.current.border = Color::Rgb(border[0], border[1], border[2]);
 }
 
 /// Download a cover and take a palette from it.
