@@ -4,6 +4,7 @@ mod auth;
 #[cfg(target_os = "macos")]
 mod capture;
 mod config;
+mod explore;
 mod history;
 mod hostproc;
 mod lyrics;
@@ -416,6 +417,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
         app.engine_error = Some("engine offline".into());
     }
     app.history_file = cfg.history.then(|| paths.history_file());
+    app.explore_file = Some(paths.explore_file());
     app.startup();
 
     let mut terminal = ratatui::init();

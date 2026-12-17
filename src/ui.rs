@@ -1,7 +1,8 @@
 //! Rendering.
 
-use crate::api::{Track, fmt_ms};
-use crate::app::{App, Item, Page, PageKind, SaveForm, Tab};
+use crate::api::{Device, Track, fmt_ms};
+use crate::app::{App, Item, Page, PageKind, Pane, SaveForm, Tab};
+use crate::explore::List;
 use crate::theme::{halftone_cell, th};
 use crate::visualizer::Mode;
 use ratatui::{
@@ -84,6 +85,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let cur = current_uri(app);
     let tab = app.tab;
     if tab != Tab::Library
+        && tab != Tab::Explore
         && tab != Tab::Podcasts
         && tab != Tab::Audiobooks
         && let Some(page) = app.pages.get_mut(&tab).and_then(|v| v.last_mut())
@@ -96,6 +98,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     match app.tab {
         Tab::Now => draw_now(f, app, body),
+        Tab::Explore => draw_explore(f, app, body),
         Tab::Library => draw_library(f, app, body),
         Tab::Search => draw_search(f, app, body),
         Tab::Queue => draw_queue(f, app, body),
@@ -120,8 +123,8 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 Cell::from(d.kind.to_lowercase()).style(Style::new().fg(th().dim)),
                 Cell::from(
                     d.volume_percent
-                        .map(|v| format!("{v}%"))
-                        .unwrap_or_default(),
+                        .map(|v| format!("volume {v}%"))
+                        .unwrap_or_else(|| "volume fixed".into()),
                 )
                 .style(Style::new().fg(th().dim)),
             ])
@@ -132,7 +135,7 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 Constraint::Length(2),
                 Constraint::Min(10),
                 Constraint::Length(12),
-                Constraint::Length(5),
+                Constraint::Length(12),
             ],
         )
         .block(block("Devices · enter to switch"))
@@ -235,9 +238,39 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
         (None, _) => ("no active device".to_string(), th().dim),
     };
+    const LOGO: u16 = 8;
+    let style = |pick: &dyn Fn(Tab) -> &'static str| -> Vec<String> {
+        Tab::ALL
+            .iter()
+            .map(|t| {
+                format!("{} {}", t.number(), pick(*t))
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    };
+    // Each title has a space either side, and a divider between.
+    let fits = |t: &[String], dev: u16| {
+        let room = area.width.saturating_sub(LOGO + dev) as usize;
+        t.iter().map(|s| s.len() + 3).sum::<usize>() <= room
+    };
+    // Full titles if they fit, then short ones, then those without the device
+    // (the volume line names it too), then only the open tab's.
     let dev_width = (Line::from(txt.as_str()).width() as u16).min(28);
+    let (long, short) = (style(&Tab::title), style(&Tab::short_title));
+    let (titles, dev_width) = if fits(&long, dev_width) {
+        (long, dev_width)
+    } else if fits(&short, dev_width) {
+        (short, dev_width)
+    } else if app.engine_error.is_none() && fits(&short, 0) {
+        (short, 0)
+    } else {
+        let only_open = style(&|t| if t == app.tab { t.short_title() } else { "" });
+        let keep = app.engine_error.is_some() || fits(&only_open, dev_width);
+        (only_open, if keep { dev_width } else { 0 })
+    };
     let [logo, tabs, dev] = Layout::horizontal([
-        Constraint::Length(8),
+        Constraint::Length(LOGO),
         Constraint::Min(10),
         Constraint::Length(dev_width),
     ])
@@ -251,23 +284,6 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         ]),
         logo,
     );
-    // Full titles if they fit, then short ones, then only the open tab's.
-    let style = |pick: &dyn Fn(Tab) -> &'static str| -> Vec<String> {
-        Tab::ALL
-            .iter()
-            .map(|t| {
-                format!("{} {}", t.number(), pick(*t))
-                    .trim_end()
-                    .to_string()
-            })
-            .collect()
-    };
-    // Each title has a space either side, and a divider between.
-    let fits = |t: &[String]| t.iter().map(|s| s.len() + 3).sum::<usize>() <= tabs.width as usize;
-    let titles = [style(&Tab::title), style(&Tab::short_title)]
-        .into_iter()
-        .find(|t| fits(t))
-        .unwrap_or_else(|| style(&|t| if t == app.tab { t.short_title() } else { "" }));
     let idx = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
     f.render_widget(
         Tabs::new(titles)
@@ -836,6 +852,30 @@ fn draw_podcasts(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
+fn draw_explore(f: &mut Frame, app: &mut App, area: Rect) {
+    let list = List::ALL
+        .iter()
+        .map(|l| (l.title().to_string(), l.about().to_string()))
+        .collect();
+    draw_saved(
+        f,
+        app,
+        area,
+        Tab::Explore,
+        Some(list),
+        Saved {
+            empty: "",
+            page: "Songs",
+            hints: &[
+                "Enter  open a list, then P plays it",
+                "",
+                "irie makes these from the artists you play. Spotify",
+                "doesn't share Discover Weekly with apps like irie.",
+            ],
+        },
+    );
+}
+
 fn draw_audiobooks(f: &mut Frame, app: &mut App, area: Rect) {
     let list = app.books.as_ref().map(|books| {
         books
@@ -903,6 +943,7 @@ fn draw_saved(
             .row_highlight_style(highlight());
         let state = match tab {
             Tab::Audiobooks => &mut app.books_state,
+            Tab::Explore => &mut app.explore_state,
             _ => &mut app.shows_state,
         };
         f.render_stateful_widget(t, left, state);
@@ -963,6 +1004,7 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         return;
     }
     let artist_page = page.kind == PageKind::Artist;
+    let mix = page.kind == PageKind::Mix;
     let mut n = 0;
     let rows = page.rows.iter().map(|it| match it {
         Item::Track(t) => {
@@ -1016,9 +1058,17 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         Item::Album(a) => Row::new(vec![
             Cell::from("◎").style(Style::new().fg(th().blue)),
             Cell::from(a.name.clone()).style(Style::new().fg(th().fg)),
-            Cell::from(a.album_type.clone().unwrap_or_else(|| "album".into()))
-                .style(Style::new().fg(th().blue)),
-            Cell::from(a.year().to_string()).style(Style::new().fg(th().dim)),
+            if mix {
+                Cell::from(a.artist_line()).style(Style::new().fg(th().muted))
+            } else {
+                Cell::from(a.album_type.clone().unwrap_or_else(|| "album".into()))
+                    .style(Style::new().fg(th().blue))
+            },
+            Cell::from(match (&a.album_type, &a.release_date) {
+                (Some(kind), Some(date)) if mix => format!("{kind}, {date}"),
+                _ => a.year().to_string(),
+            })
+            .style(Style::new().fg(th().dim)),
             Cell::from(
                 Line::from(
                     a.total_tracks
@@ -1305,30 +1355,63 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
                 .style(Style::new().fg(th().dim)),
         ])
     });
-    f.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Length(3),
-                Constraint::Percentage(55),
-                Constraint::Percentage(45),
-            ],
-        )
-        .block(block(format!("Top artists · {}", app.top_range.label()))),
-        artists,
+    let t = Table::new(
+        rows,
+        [
+            Constraint::Length(3),
+            Constraint::Percentage(55),
+            Constraint::Percentage(45),
+        ],
     );
+    let title = format!("Top artists · {}", app.top_range.label());
+    let t = pane(t, title, app.pane == Pane::Artists);
+    f.render_stateful_widget(t, artists, &mut app.artists_state);
 
     let [top, recent] =
         Layout::vertical([Constraint::Percentage(60), Constraint::Min(4)]).areas(right);
     let cur = current_uri(app);
-    let t = track_table(
-        &app.top_tracks,
-        cur.as_deref(),
-        format!("Top tracks · {} · t to change", app.top_range.label()),
-    );
+    let t = track_table(&app.top_tracks, cur.as_deref(), String::new());
+    let title = format!("Top tracks · {} · t to change", app.top_range.label());
+    let t = pane(t, title, app.pane == Pane::Tracks);
     f.render_stateful_widget(t, top, &mut app.profile_state);
-    let rt = track_table(&app.recent, cur.as_deref(), "Recently played".into());
-    f.render_widget(rt, recent);
+    let t = track_table(&app.recent, cur.as_deref(), String::new());
+    let t = pane(t, "Recently played".into(), app.pane == Pane::Recent);
+    f.render_stateful_widget(t, recent, &mut app.recent_state);
+}
+
+/// One of several lists on screen: only the one keys act on is marked.
+fn pane(t: Table<'_>, title: String, focused: bool) -> Table<'_> {
+    let b = block(title);
+    if focused {
+        t.block(b.border_style(Style::new().fg(th().accent)))
+            .row_highlight_style(highlight())
+    } else {
+        t.block(b).row_highlight_style(Style::new())
+    }
+}
+
+/// The volume in words, a small bar, and which device it belongs to.
+fn volume_line(d: &Device) -> Line<'static> {
+    const CELLS: usize = 10;
+    let dim = Style::new().fg(th().dim);
+    let name = Span::styled(format!(" on {} ", d.name), dim);
+    let Some(v) = d.volume_percent else {
+        return Line::from(vec![Span::styled("Volume can't be changed", dim), name]);
+    };
+    // Any sound at all shows at least one cell.
+    let on = (v as usize * CELLS).div_ceil(100).min(CELLS);
+    let value = if v == 0 {
+        "muted".to_string()
+    } else {
+        format!("{v}%")
+    };
+    Line::from(vec![
+        Span::styled("Volume ", dim),
+        Span::styled("━".repeat(on), Style::new().fg(th().accent)),
+        Span::styled("─".repeat(CELLS - on), Style::new().fg(th().faint)),
+        Span::styled(format!(" {value}"), Style::new().fg(th().strong).bold()),
+        name,
+    ])
 }
 
 fn draw_player(f: &mut Frame, app: &App, area: Rect) {
@@ -1372,24 +1455,19 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(th().dim)
         }
     };
-    let vol = app
-        .volume_pct()
-        .map(|v| format!("vol {v:>3}% "))
-        .unwrap_or_default();
     let right = Line::from(vec![
         Span::styled("⇄ shuffle  ", on(shuffle)),
         Span::styled(
             if repeat == "track" {
-                "↻ track  "
+                "↻ track "
             } else {
-                "↻ repeat  "
+                "↻ repeat "
             },
             on(repeat != "off"),
         ),
-        Span::styled(vol, Style::new().fg(th().fg)),
     ])
     .alignment(Alignment::Right);
-    let [ll, lr] = Layout::horizontal([Constraint::Min(10), Constraint::Length(34)]).areas(l1);
+    let [ll, lr] = Layout::horizontal([Constraint::Min(10), Constraint::Length(22)]).areas(l1);
     f.render_widget(Line::from(left), ll);
     f.render_widget(right, lr);
 
@@ -1445,7 +1523,19 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(th().dim),
         ));
     }
-    f.render_widget(Line::from(l3s), l3);
+    // Volume matters more than where the music comes from, so it gets its
+    // full width and the rest is cut.
+    let volume = pb
+        .and_then(|p| p.device.as_ref())
+        .map(volume_line)
+        .unwrap_or_default();
+    let [ll, lr] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length((volume.width() as u16).min(l3.width)),
+    ])
+    .areas(l3);
+    f.render_widget(Line::from(l3s), ll);
+    f.render_widget(volume, lr);
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -1471,7 +1561,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("space", "play/pause"),
             ("n/p", "next/prev"),
             ("←/→", "seek"),
-            ("+/-", "vol"),
+            ("+/-", "volume"),
             ("v", "visual"),
             (
                 "L",
@@ -1485,6 +1575,15 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ),
             ("d", "devices"),
         ],
+        _ if app.page().is_some_and(|p| p.kind == PageKind::Mix) => &[
+            ("enter", "play/open"),
+            ("P", "play"),
+            ("a", "queue"),
+            ("A/B", "artist/album"),
+            ("R", "new list"),
+            ("esc", "back"),
+        ],
+        Tab::Explore if app.page().is_none() => &[("enter", "open")],
         Tab::Podcasts if app.page().is_some() => &[
             ("enter", "play/resume"),
             ("P", "play latest"),
@@ -1505,7 +1604,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("A/B", "artist/album"),
             ("esc", "back"),
         ],
-        Tab::Library => &[("enter", "open"), ("P", "play playlist"), ("R", "refresh")],
+        Tab::Library | Tab::Explore => {
+            &[("enter", "open"), ("P", "play playlist"), ("R", "refresh")]
+        }
         Tab::Search => &[
             ("/", "type"),
             ("enter", "play/open"),
@@ -1515,7 +1616,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ],
         Tab::Queue => &[("enter", "skip to"), ("R", "refresh")],
         Tab::Profile => &[
-            ("enter", "play"),
+            ("←/→", "switch list"),
+            ("enter", "play/open"),
             ("a", "queue"),
             ("t", "time range"),
             ("S", "save played songs"),
@@ -1532,7 +1634,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
 fn draw_help(f: &mut Frame) {
     let rows = [
         ("Global", ""),
-        ("1-7 / tab", "switch view"),
+        ("1-8 / tab", "switch view"),
         ("space", "play / pause"),
         ("n / p", "next / previous track"),
         ("← → , .", "seek 10s"),
@@ -1552,6 +1654,7 @@ fn draw_help(f: &mut Frame) {
         ("j k ↑ ↓ g G", "move"),
         ("enter", "play / open"),
         ("a", "add to queue"),
+        ("← → h l", "switch list (Profile)"),
         ("A / B", "go to artist / album"),
         ("P", "play the whole page"),
         ("esc", "back"),
@@ -1752,12 +1855,12 @@ mod tests {
         };
         let s = screen(&mut app, 130, 20);
         assert!(
-            s.contains("7 Audiobooks") && s.contains("Audiobooks (1)") && s.contains("AUDIOBOOK "),
+            s.contains("8 Audiobooks") && s.contains("Audiobooks (1)") && s.contains("AUDIOBOOK "),
             "{s}"
         );
         assert_eq!(s.matches("locked").count(), 1, "{s}");
-        assert!(screen(&mut app, 100, 20).contains("7 Books"));
-        assert!(screen(&mut app, 60, 20).contains("6 │ 7 Books"));
+        assert!(screen(&mut app, 100, 20).contains("8 Books"));
+        assert!(screen(&mut app, 60, 20).contains("7 │ 8 Books"));
 
         // A locked chapter explains itself instead of playing.
         app.on_event(Event::Key(KeyEvent::new(
@@ -2101,6 +2204,77 @@ mod tests {
                 )
                 .unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_lists_explore_and_volume() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let press = |app: &mut App, c| {
+            app.on_event(Event::Key(KeyEvent::new(c, KeyModifiers::NONE)));
+        };
+        let show = |app: &mut App, w| {
+            let mut term = Terminal::new(TestBackend::new(w, 24)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (buf.content.chunks(w as usize))
+                .map(|r| r.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+                .collect::<String>()
+        };
+        let song = |n: &str| Track {
+            name: n.into(),
+            uri: format!("spotify:track:{n}"),
+            ..Default::default()
+        };
+        app.tab = Tab::Profile;
+        app.on_msg(Msg::Top {
+            artists: vec![crate::api::Artist {
+                name: "Dennis Brown".into(),
+                uri: "spotify:artist:x".into(),
+                ..Default::default()
+            }],
+            tracks: vec![song("t1"), song("t2")],
+            recent: vec![song("r1"), song("r2"), song("r3")],
+        });
+        assert_eq!(app.pane, Pane::Tracks);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.recent_state.selected(), Some(1));
+        assert_eq!(app.profile_state.selected(), Some(0), "others stay put");
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.pane, Pane::Artists, "wraps around");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.page().unwrap().title, "Dennis Brown");
+        press(&mut app, KeyCode::Esc);
+
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.tab, Tab::Explore);
+        assert!(show(&mut app, 110).contains("Weekly mix"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.page().unwrap().kind, PageKind::Mix);
+
+        let device = |volume| crate::api::Device {
+            name: "Kitchen".into(),
+            volume_percent: volume,
+            ..Default::default()
+        };
+        for (v, want) in [
+            (Some(65), "Volume ━━━━━━━─── 65% on Kitchen"),
+            (Some(1), "Volume ━───────── 1% on Kitchen"),
+            (Some(0), "Volume ────────── muted on Kitchen"),
+            (None, "Volume can't be changed on Kitchen"),
+        ] {
+            app.on_msg(Msg::Playback(Some(crate::api::PlaybackState {
+                device: Some(device(v)),
+                ..Default::default()
+            })));
+            for w in [110, 60] {
+                assert!(show(&mut app, w).contains(want), "{want} at {w}");
+            }
+            show(&mut app, 20);
         }
     }
 

@@ -7,7 +7,7 @@ read time-synced lyrics and check your profile and stats without leaving the
 terminal.
 
 ```
- irie    1 Profile │ 2 Now Playing │ 3 Library │ 4 Search │ 5 Queue │ 6 Podcasts │ 7 Audiobooks   ♪ irie
+ irie    1 Profile │ 2 Now │ 3 Explore │ 4 Library │ 5 Search │ 6 Queue │ 7 Podcasts │ 8 Books
 ╭ Now Playing · spectrum ───────────────────────────────────────────────────────────────╮
 │                                  Three Little Birds                                   │
 │                                Bob Marley & The Wailers                               │
@@ -17,8 +17,9 @@ terminal.
 │      ▃▃ ██ ██ ██ ██             ██ ██ ██ ██ ▂▂          ▃▃ ██ ██ ██ ██             ██ │
 │   ▄▄ ██ ██ ██ ██ ██ ██ ▆▆ ▇▇ ██ ██ ██ ██ ██ ██ ██ ▁▁ ██ ██ ██ ██ ██ ██ ██ ▅▅ ██ ██ ██ │
 ╰───────────────────────────────────────────────────────────────────────────────────────╯
-│ ▶ Three Little Birds  Bob Marley & The Wailers              ⇄ shuffle  ↻ repeat  vol 60% │
-│    0:42  ━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────────────── 3:00 │
+│ ▶ Three Little Birds  Bob Marley & The Wailers                   ⇄ shuffle  ↻ repeat  │
+│    0:42  ━━━━━━━━━━━━━━━━━━━━───────────────────────────────────────────────── 3:00   │
+│ ▮▮▮▮▮▮▮▯▯▯▯▯   from album                           Volume ━━━━━━──── 60% on irie     │
 ```
 
 ## Features
@@ -48,6 +49,10 @@ terminal.
   visualizer style, and a visualizer strip that moves with the music in the
   current theme's colors. It shows over whatever app is in front; the ♪ button
   in the Control Strip brings it back. Turn it off with `touch_bar = false`.
+- **Explore**: a weekly mix of songs you haven't played lately by artists you
+  play, new releases from those artists, and popular new releases. irie makes
+  these lists itself: Spotify doesn't share Discover Weekly or Release Radar
+  with personal apps.
 - **Library**: your playlists and Liked Songs. Open one, play from any track, or
   queue tracks.
 - **Search**: tracks, artists, albums and playlists.
@@ -129,7 +134,7 @@ irie logout
 
 | Key | Action |
 | --- | --- |
-| `1`–`7`, `tab` | switch view |
+| `1`–`8`, `tab` | switch view |
 | `space` | play / pause |
 | `n` / `p` | next / previous |
 | `←` `→` (or `,` `.`) | seek 10 s |
@@ -149,7 +154,9 @@ irie logout
 | `P` | play the whole page (album, artist, playlist), or continue an audiobook |
 | `S` | save songs you played as a playlist |
 | `esc` | back |
+| `←` `→` (or `h` `l`) | (Profile) switch between top artists, top tracks and recently played |
 | `t` | (Profile) change time range |
+| `R` | refresh a list; in an Explore list, make a new one |
 | `?` | help |
 | `q` | quit |
 

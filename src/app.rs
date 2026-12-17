@@ -4,6 +4,7 @@ use crate::api::{
     Album, Api, Artist, Audiobook, Device, PlaybackState, Playlist, Queue, Show, TimeRange, Track,
     User,
 };
+use crate::explore::{self, List};
 use crate::history::{self, Play, Range};
 use crate::visualizer::{self, Analyzer, FFT_SIZE};
 use crate::webplayer::{SpeakerEvent, WebSpeaker};
@@ -17,6 +18,7 @@ use tokio::sync::mpsc::UnboundedSender;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Now,
+    Explore,
     Library,
     Search,
     Queue,
@@ -26,9 +28,10 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Profile,
         Tab::Now,
+        Tab::Explore,
         Tab::Library,
         Tab::Search,
         Tab::Queue,
@@ -38,6 +41,7 @@ impl Tab {
     pub fn title(self) -> &'static str {
         match self {
             Tab::Now => "Now Playing",
+            Tab::Explore => "Explore",
             Tab::Library => "Library",
             Tab::Search => "Search",
             Tab::Queue => "Queue",
@@ -91,6 +95,8 @@ pub enum PageKind {
     Artist,
     Show,
     Book,
+    /// A list irie put together for the Explore tab.
+    Mix,
 }
 
 impl PageKind {
@@ -101,6 +107,7 @@ impl PageKind {
             PageKind::Artist => "ARTIST",
             PageKind::Show => "PODCAST",
             PageKind::Book => "AUDIOBOOK",
+            PageKind::Mix => "EXPLORE",
         }
     }
 }
@@ -145,6 +152,25 @@ impl Page {
                 }
             })
             .collect()
+    }
+}
+
+/// The lists on the Profile tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pane {
+    Artists,
+    #[default]
+    Tracks,
+    Recent,
+}
+
+impl Pane {
+    fn step(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Pane::Artists, true) | (Pane::Recent, false) => Pane::Tracks,
+            (Pane::Tracks, true) | (Pane::Artists, false) => Pane::Recent,
+            (Pane::Recent, true) | (Pane::Tracks, false) => Pane::Artists,
+        }
     }
 }
 
@@ -224,7 +250,15 @@ pub struct App {
     pub top_artists: Vec<Artist>,
     pub top_tracks: Vec<Track>,
     pub recent: Vec<Track>,
+    /// The Profile list that keys act on.
+    pub pane: Pane,
+    pub artists_state: TableState,
     pub profile_state: TableState,
+    pub recent_state: TableState,
+
+    pub explore_state: TableState,
+    /// Where Explore lists are kept between runs.
+    pub explore_file: Option<std::path::PathBuf>,
 
     pub library: Vec<Item>,
     pub library_state: TableState,
@@ -361,6 +395,10 @@ fn continue_at(chapters: &[Track]) -> Option<usize> {
     (start..chapters.len()).find(|&i| open(&chapters[i]))
 }
 
+fn pick<T: Clone>(state: &TableState, list: &[T]) -> Option<T> {
+    list.get(state.selected()?).cloned()
+}
+
 fn sel(state: &mut TableState, len: usize, delta: isize) {
     if len == 0 {
         state.select(None);
@@ -396,7 +434,12 @@ impl App {
             top_artists: vec![],
             top_tracks: vec![],
             recent: vec![],
+            pane: Pane::default(),
+            artists_state: TableState::default(),
             profile_state: TableState::default(),
+            recent_state: TableState::default(),
+            explore_state: TableState::default().with_selected(Some(0)),
+            explore_file: None,
             library: vec![Item::Liked],
             library_state: TableState::default().with_selected(Some(0)),
             pages: Default::default(),
@@ -611,6 +654,40 @@ impl App {
         } else {
             self.show_lyrics
         }
+    }
+
+    fn open_explore(&mut self, list: List) {
+        self.push_page(Page::new(
+            PageKind::Mix,
+            list.key().into(),
+            list.title().into(),
+            String::new(),
+        ));
+        self.load_explore(list, false);
+    }
+
+    /// `again` asks for a fresh list instead of the one kept on disk.
+    fn load_explore(&self, list: List, again: bool) {
+        let (api, file) = (self.api.clone(), self.explore_file.clone());
+        let history = self.history_file.clone();
+        self.spawn(async move {
+            let month_ago = chrono::Local::now().timestamp_millis() - 28 * 86_400_000;
+            let played = history
+                .and_then(|f| history::load(&f).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.at >= month_ago)
+                .map(|p| p.uri)
+                .collect();
+            let found = explore::get(&api, list, file.as_deref(), &played, again).await?;
+            Ok(Msg::Page {
+                key: list.key().into(),
+                subtitle: Some(found.subtitle(list)),
+                rows: (found.tracks.into_iter().map(Item::Track))
+                    .chain(found.albums.into_iter().map(Item::Album))
+                    .collect(),
+            })
+        });
     }
 
     fn load_shows(&mut self) {
@@ -1253,15 +1330,22 @@ impl App {
                 .queue_state
                 .selected()
                 .and_then(|i| self.queue.as_ref()?.queue.get(i).cloned()),
-            Tab::Profile => self
-                .profile_state
-                .selected()
-                .and_then(|i| self.top_tracks.get(i).cloned()),
+            Tab::Profile => match self.pane {
+                Pane::Artists => None,
+                Pane::Tracks => pick(&self.profile_state, &self.top_tracks),
+                Pane::Recent => pick(&self.recent_state, &self.recent),
+            },
             _ => None,
         }
     }
 
     fn go_to_artist(&mut self) {
+        if self.tab == Tab::Profile && self.pane == Pane::Artists && self.page().is_none() {
+            if let Some(a) = pick(&self.artists_state, &self.top_artists) {
+                self.open_artist(&a.uri, &a.name);
+            }
+            return;
+        }
         let Some(t) = self.focused_track() else {
             return;
         };
@@ -1334,6 +1418,7 @@ impl App {
                             PageKind::Liked
                             | PageKind::Artist
                             | PageKind::Show
+                            | PageKind::Mix
                             | PageKind::Book => self.play_tracks(PlayCtx::Uris, &tracks, idx),
                         }
                     }
@@ -1350,7 +1435,12 @@ impl App {
                     page.tracks(),
                 );
                 match kind {
-                    PageKind::Liked => self.play_tracks(PlayCtx::Uris, &tracks, 0),
+                    PageKind::Mix if tracks.is_empty() => {
+                        if let Some(Item::Album(a)) = page.selected().cloned() {
+                            self.play_context(a.uri, &a.name);
+                        }
+                    }
+                    PageKind::Liked | PageKind::Mix => self.play_tracks(PlayCtx::Uris, &tracks, 0),
                     PageKind::Book => match continue_at(&tracks) {
                         Some(i) => self.play_chapters(&tracks, i),
                         None if tracks.is_empty() => {}
@@ -1363,6 +1453,14 @@ impl App {
                         }
                     }
                     _ => self.play_context(key, &title),
+                }
+                true
+            }
+            KeyCode::Char('R') if page.kind == PageKind::Mix => {
+                let list = List::from_key(&page.key);
+                if let Some(list) = list.filter(|_| !page.loading) {
+                    page.loading = true;
+                    self.load_explore(list, true);
                 }
                 true
             }
@@ -1558,7 +1656,9 @@ impl App {
                 self.top_artists = artists;
                 self.top_tracks = tracks;
                 self.recent = recent;
+                sel(&mut self.artists_state, self.top_artists.len(), 0);
                 sel(&mut self.profile_state, self.top_tracks.len(), 0);
+                sel(&mut self.recent_state, self.recent.len(), 0);
             }
             Msg::Devices(ds) => {
                 let mut st = TableState::default();
@@ -1765,7 +1865,7 @@ impl App {
             KeyCode::BackTab => {
                 self.set_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()])
             }
-            KeyCode::Char(c @ '1'..='7') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='8') => self.set_tab(Tab::ALL[c as usize - '1' as usize]),
             KeyCode::Char(' ') => self.toggle_play(),
             KeyCode::Char('n') => self.skip(true),
             KeyCode::Char('p') => self.skip(false),
@@ -1857,6 +1957,21 @@ impl App {
                 true
             }
             Tab::Now => false,
+            Tab::Explore => {
+                if delta != 0 {
+                    sel(&mut self.explore_state, List::ALL.len(), delta);
+                    return true;
+                }
+                match code {
+                    KeyCode::Enter | KeyCode::Char('l') => {
+                        if let Some(list) = pick(&self.explore_state, &List::ALL) {
+                            self.open_explore(list);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
             Tab::Audiobooks => {
                 let books = self.books.as_deref().unwrap_or_default();
                 if delta != 0 {
@@ -2009,31 +2124,43 @@ impl App {
             }
             Tab::Profile => {
                 if delta != 0 {
-                    sel(&mut self.profile_state, self.top_tracks.len(), delta);
+                    let (state, len) = match self.pane {
+                        Pane::Artists => (&mut self.artists_state, self.top_artists.len()),
+                        Pane::Tracks => (&mut self.profile_state, self.top_tracks.len()),
+                        Pane::Recent => (&mut self.recent_state, self.recent.len()),
+                    };
+                    sel(state, len, delta);
                     return true;
                 }
                 match code {
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        self.pane = self.pane.step(true);
+                        true
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        self.pane = self.pane.step(false);
+                        true
+                    }
                     KeyCode::Char('t') => {
                         self.top_range = self.top_range.next();
                         self.load_top();
                         true
                     }
                     KeyCode::Enter => {
-                        let tracks = self.top_tracks.clone();
-                        self.play_tracks(
-                            PlayCtx::Uris,
-                            &tracks,
-                            self.profile_state.selected().unwrap_or(0),
-                        );
+                        let (tracks, state) = match self.pane {
+                            Pane::Artists => {
+                                self.go_to_artist();
+                                return true;
+                            }
+                            Pane::Tracks => (self.top_tracks.clone(), &self.profile_state),
+                            Pane::Recent => (self.recent.clone(), &self.recent_state),
+                        };
+                        let at = state.selected().unwrap_or(0);
+                        self.play_tracks(PlayCtx::Uris, &tracks, at);
                         true
                     }
                     KeyCode::Char('a') => {
-                        if let Some(t) = self
-                            .profile_state
-                            .selected()
-                            .and_then(|i| self.top_tracks.get(i))
-                            .cloned()
-                        {
+                        if let Some(t) = self.focused_track() {
                             self.enqueue(&t);
                         }
                         true

@@ -78,6 +78,10 @@ impl Paths {
         self.config_dir.join("history.jsonl")
     }
 
+    pub fn explore_file(&self) -> PathBuf {
+        self.config_dir.join("explore.json")
+    }
+
     pub fn token_file(&self) -> PathBuf {
         self.config_dir.join("token.json")
     }

@@ -6,8 +6,8 @@
 use crate::auth::Auth;
 use anyhow::{Result, anyhow, bail};
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -80,7 +80,7 @@ impl User {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Named {
     pub name: String,
@@ -98,7 +98,7 @@ pub struct Artist {
     pub followers: Option<Followers>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Album {
     pub name: String,
@@ -132,7 +132,7 @@ pub fn uri_id(uri: &str) -> &str {
     uri.rsplit(':').next().unwrap_or(uri)
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Image {
     pub url: String,
@@ -150,7 +150,7 @@ fn saved_book(mut v: Value) -> Option<Audiobook> {
 }
 
 /// A track, a podcast episode or an audiobook chapter.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Track {
     pub name: String,
@@ -173,7 +173,7 @@ pub struct Track {
     pub chapter: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResumePoint {
     pub fully_played: bool,
@@ -884,6 +884,36 @@ impl Api {
             .get(&format!("/search?q={}&type=track&limit=10", enc(q)))
             .await?;
         Ok(flatten(r.tracks))
+    }
+
+    /// Popular releases from the last two weeks (`tag:new`).
+    pub async fn new_albums(&self, count: usize) -> Result<Vec<Album>> {
+        let mut out = vec![];
+        while out.len() < count {
+            let r: SearchResults = self
+                .get(&format!(
+                    "/search?q=tag%3Anew&type=album&limit=10&offset={}",
+                    out.len()
+                ))
+                .await?;
+            let page = flatten(r.albums);
+            if page.is_empty() {
+                break;
+            }
+            out.extend(page);
+        }
+        Ok(out)
+    }
+
+    /// Releases from the last two weeks by artists with a name like this.
+    pub async fn new_albums_by(&self, artist: &str) -> Result<Vec<Album>> {
+        let r: SearchResults = self
+            .get(&format!(
+                "/search?q={}&type=album&limit=10",
+                enc(&format!("artist:\"{artist}\" tag:new"))
+            ))
+            .await?;
+        Ok(flatten(r.albums))
     }
 
     // ----- player -----
