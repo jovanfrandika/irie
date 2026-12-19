@@ -6,6 +6,7 @@
 //! weeks, so irie builds its own lists from those.
 
 use crate::api::{Album, Api, Artist, TimeRange, Track, uri_id};
+use crate::i18n::{tr, trf};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Local};
 use futures::{StreamExt, stream};
@@ -72,12 +73,12 @@ pub struct Found {
 impl Found {
     pub fn subtitle(&self, list: List) -> String {
         match list {
-            List::Mix => format!(
+            List::Mix => trf(
                 "{} songs you haven't played lately · new every Monday",
-                self.tracks.len()
+                &[&self.tracks.len()],
             ),
-            List::Yours => "Last two weeks, up to 3 songs each · B opens the release".into(),
-            List::Everyone => format!("{} popular releases, last two weeks", self.albums.len()),
+            List::Yours => tr("Last two weeks, up to 3 songs each · B opens the release").into(),
+            List::Everyone => trf("{} popular releases, last two weeks", &[&self.albums.len()]),
         }
     }
 }
@@ -161,7 +162,10 @@ async fn your_artists(api: &Api) -> Result<Vec<Artist>> {
     let mut seen = HashSet::new();
     all.retain(|a| !a.uri.is_empty() && seen.insert(a.uri.clone()));
     if all.is_empty() {
-        bail!("Spotify doesn't know your top artists yet; play some music first");
+        bail!(
+            "{}",
+            tr("Spotify doesn't know your top artists yet; play some music first")
+        );
     }
     Ok(all)
 }

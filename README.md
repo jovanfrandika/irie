@@ -30,7 +30,9 @@ terminal.
   about 170 MB in total). You can also move playback to any other device (`d`).
 - **Visualize**: a real FFT of the audio that's playing, in three styles
   (spectrum bars, mirrored bars, oscilloscope). On macOS 14.2+ irie listens to
-  its own player's output, after asking once for permission.
+  its own player's output, after asking once for permission. Or press `v`
+  until you get **cats**, who dance to songs, sway to quiet music, listen to
+  podcasts, read along with audiobooks and sleep when nothing plays.
 - **Lyrics**: press `L` for time-synced lyrics that follow the song, from
   [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
   track's title, artist, album and length are sent to look them up.
@@ -64,6 +66,9 @@ terminal.
   (4 weeks / 6 months / all time) and recently played.
 - **Themes**: eight fixed ones, and `auto`, which follows the cover art and
   the beat (`T`).
+- **Languages**: English, Japanese (日本語), and Chinese in traditional
+  (繁體中文) and simplified (简体中文) characters. irie follows your system,
+  or set `language` in the config.
 - **CLI**: one-off commands for scripts and status bars (see below).
 
 irie only uses Spotify's public Web API and Web Playback SDK.

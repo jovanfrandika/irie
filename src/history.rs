@@ -6,6 +6,7 @@
 //! machine.
 
 use crate::api::{Api, Playlist};
+use crate::i18n::{tr, trf};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Days, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -233,7 +234,10 @@ pub async fn save(api: &Api, plays: &[Play], name: &str, range: &Range) -> Resul
     if songs.is_empty() {
         bail!("no songs recorded in {}", range.label());
     }
-    let count = |n: usize| format!("{n} song{}", if n == 1 { "" } else { "s" });
+    let count = |n: usize| match n {
+        1 => tr("1 song").to_string(),
+        n => trf("{} songs", &[&n]),
+    };
     let me = api.me().await?;
     let playlists = api.playlists().await?;
     if let Some(p) = find_own(&playlists, &me.id, name) {
@@ -249,10 +253,10 @@ pub async fn save(api: &Api, plays: &[Play], name: &str, range: &Range) -> Resul
             .filter(|u| !have.contains(u))
             .collect();
         if new.is_empty() {
-            return Ok(format!("\"{}\" already has all of those songs", p.name));
+            return Ok(trf("\"{}\" already has all of those songs", &[&p.name]));
         }
         api.add_to_playlist(&p.id, &new).await?;
-        return Ok(format!("Added {} to \"{}\"", count(new.len()), p.name));
+        return Ok(trf("Added {} to \"{}\"", &[&count(new.len()), &p.name]));
     }
     let p = api
         .create_playlist(name, &format!("Played {}. Saved by irie.", range.label()))
@@ -261,7 +265,7 @@ pub async fn save(api: &Api, plays: &[Play], name: &str, range: &Range) -> Resul
     api.add_to_playlist(&p.id, &uris).await.with_context(|| {
         format!("created \"{name}\", but couldn't add the songs; save again to retry")
     })?;
-    Ok(format!("Created \"{name}\" with {}", count(uris.len())))
+    Ok(trf("Created \"{}\" with {}", &[&name, &count(uris.len())]))
 }
 
 #[cfg(test)]

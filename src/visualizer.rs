@@ -14,6 +14,7 @@ pub enum Mode {
     Bars,
     Mirror,
     Wave,
+    Cats,
 }
 
 impl Mode {
@@ -21,7 +22,8 @@ impl Mode {
         match self {
             Self::Bars => Self::Mirror,
             Self::Mirror => Self::Wave,
-            Self::Wave => Self::Bars,
+            Self::Wave => Self::Cats,
+            Self::Cats => Self::Bars,
         }
     }
     pub fn label(self) -> &'static str {
@@ -29,6 +31,7 @@ impl Mode {
             Self::Bars => "spectrum",
             Self::Mirror => "mirror",
             Self::Wave => "oscilloscope",
+            Self::Cats => "cats",
         }
     }
 }
@@ -48,6 +51,10 @@ pub struct Analyzer {
     pub pulse: f32,
     bass_avg: f32,
     since_beat: u32,
+    /// Beats found so far.
+    pub beats: u64,
+    /// Beats a second, smoothed; 0 without a beat.
+    pub tempo: f32,
     pub active: bool,
     /// Sample rate of `samples`, in Hz.
     pub sample_rate: f32,
@@ -72,6 +79,8 @@ impl Default for Analyzer {
             pulse: 0.0,
             bass_avg: 0.0,
             since_beat: 0,
+            beats: 0,
+            tempo: 0.0,
             active: false,
             sample_rate: SAMPLE_RATE,
         }
@@ -101,10 +110,19 @@ impl Analyzer {
             self.bass_avg = bass;
         }
         if bass > 0.01 && bass > self.bass_avg * 1.4 && self.since_beat >= 8 {
+            // Frames are 1/30 s apart; ignore gaps too long to be a beat.
+            if self.since_beat <= 45 {
+                let rate = 30.0 / self.since_beat as f32;
+                self.tempo += (rate - self.tempo) * 0.25;
+            }
             self.pulse = 1.0;
             self.since_beat = 0;
+            self.beats += 1;
         } else {
             self.pulse *= 0.88;
+            if self.since_beat > 60 {
+                self.tempo *= 0.97;
+            }
         }
         self.bass_avg += (bass - self.bass_avg) * 0.06;
     }
@@ -153,6 +171,7 @@ impl Analyzer {
             self.detect_beat();
         } else {
             self.pulse *= 0.85;
+            self.tempo = 0.0;
             self.bass_avg = 0.0;
             self.samples.fill(0.0);
             self.level *= 0.85;
@@ -238,10 +257,14 @@ mod tests {
                 a.update(16, true);
                 beats += (a.pulse == 1.0) as u32;
             }
-            beats
+            (beats, a.tempo)
         };
-        let beats = count(true);
+        let (beats, tempo) = count(true);
         assert!((17..=21).contains(&beats), "20 kicks, found {beats}");
-        assert_eq!(count(false), 0);
+        assert!(
+            (1.8..2.2).contains(&tempo),
+            "120 bpm is 2 a second, got {tempo}"
+        );
+        assert_eq!(count(false), (0, 0.0));
     }
 }

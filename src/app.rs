@@ -6,6 +6,7 @@ use crate::api::{
 };
 use crate::explore::{self, List};
 use crate::history::{self, Play, Range};
+use crate::i18n::{tr, trf};
 use crate::visualizer::{self, Analyzer, FFT_SIZE};
 use crate::webplayer::{SpeakerEvent, WebSpeaker};
 use anyhow::Result;
@@ -296,6 +297,8 @@ pub struct App {
     pub status: Option<(String, bool, Instant)>,
     pub analyzer: Analyzer,
     pub viz_mode: visualizer::Mode,
+    /// When irie started, for animations that follow time.
+    started: Instant,
     pub engine_error: Option<String>,
     pub viz_bands: usize,
     autoconnected: bool,
@@ -466,6 +469,7 @@ impl App {
             status: None,
             analyzer: Analyzer::default(),
             viz_mode: visualizer::Mode::Bars,
+            started: Instant::now(),
             engine_error: None,
             viz_bands: 48,
             autoconnected: false,
@@ -553,13 +557,15 @@ impl App {
 
     fn open_save_form(&mut self) {
         let Some(file) = self.history_file.clone() else {
-            return self.error("History is off: remove history = false from your config");
+            return self.error(tr(
+                "History is off: remove history = false from your config",
+            ));
         };
         self.save_form = Some(SaveForm {
             fields: [
                 "today".into(),
                 "now".into(),
-                chrono::Local::now().format("Played %-d %b").to_string(),
+                chrono::Local::now().format(tr("Played %-d %b")).to_string(),
             ],
             focus: 0,
             plays: None,
@@ -660,7 +666,7 @@ impl App {
         self.push_page(Page::new(
             PageKind::Mix,
             list.key().into(),
-            list.title().into(),
+            tr(list.title()).into(),
             String::new(),
         ));
         self.load_explore(list, false);
@@ -740,7 +746,7 @@ impl App {
         if t.is_locked() && self.locked_warned.as_ref() != Some(&t.uri) {
             self.locked_warned = Some(t.uri.clone());
             return self.error(
-                "Spotify says you need to buy this book to play this chapter. Press enter again to try anyway.",
+                tr("Spotify says you need to buy this book to play this chapter. Press enter again to try anyway."),
             );
         }
         self.locked_warned = None;
@@ -760,9 +766,9 @@ impl App {
         let api = self.api.clone();
         let from = t.resume_ms();
         self.info(if from > 0 {
-            format!("Resuming {} at {}", t.name, crate::api::fmt_ms(from))
+            trf("Resuming {} at {}", &[&t.name, &crate::api::fmt_ms(from)])
         } else {
-            format!("Playing {}", t.name)
+            trf("Playing {}", &[&t.name])
         });
         self.command("play", async move {
             api.play_episodes(dev.as_deref(), &uris, from).await
@@ -988,11 +994,11 @@ impl App {
 
     fn set_volume(&mut self, v: u8) {
         let Some(d) = self.playback.as_mut().and_then(|p| p.device.as_mut()) else {
-            return self.error("No active device; play something first");
+            return self.error(tr("No active device; play something first"));
         };
         if d.volume_percent.is_none() {
             let name = d.name.clone();
-            return self.error(format!("{name} doesn't let apps change its volume"));
+            return self.error(trf("{} doesn't let apps change its volume", &[&name]));
         }
         d.volume_percent = Some(v as u32);
         self.volume.device = d.id.clone();
@@ -1046,7 +1052,7 @@ impl App {
         let Some(pb) = &mut self.playback else { return };
         pb.shuffle_state = !pb.shuffle_state;
         let on = pb.shuffle_state;
-        self.info(if on { "Shuffle on" } else { "Shuffle off" });
+        self.info(tr(if on { "Shuffle on" } else { "Shuffle off" }));
         let api = self.api.clone();
         self.command("shuffle", async move { api.shuffle(on).await });
     }
@@ -1059,7 +1065,7 @@ impl App {
             _ => "off",
         };
         pb.repeat_state = next.to_string();
-        self.info(format!("Repeat: {next}"));
+        self.info(trf("Repeat: {}", &[&tr(next)]));
         let api = self.api.clone();
         self.command("repeat", async move { api.repeat(next).await });
     }
@@ -1068,7 +1074,7 @@ impl App {
         let Some(track) = tracks.get(idx) else { return };
         let dev = self.target_device();
         let api = self.api.clone();
-        self.info(format!("Playing {}", track.name));
+        self.info(trf("Playing {}", &[&track.name]));
         match ctx {
             PlayCtx::Context(uri) => {
                 let start = track.uri.clone();
@@ -1094,7 +1100,7 @@ impl App {
             .as_ref()
             .map(|a| a.uri.clone())
             .filter(|u| !u.is_empty());
-        self.info(format!("Playing {}", t.name));
+        self.info(trf("Playing {}", &[&t.name]));
         self.command("play", async move {
             match album {
                 Some(a) => api.play_context(dev.as_deref(), &a, Some(&uri)).await,
@@ -1106,7 +1112,7 @@ impl App {
     fn play_context(&mut self, uri: String, name: &str) {
         let dev = self.target_device();
         let api = self.api.clone();
-        self.info(format!("Playing {name}"));
+        self.info(trf("Playing {}", &[&name]));
         self.command("play", async move {
             api.play_context(dev.as_deref(), &uri, None).await
         });
@@ -1116,7 +1122,7 @@ impl App {
         let api = self.api.clone();
         let uri = t.uri.clone();
         let tx = self.tx.clone();
-        self.info(format!("Queued {}", t.name));
+        self.info(trf("Queued {}", &[&t.name]));
         self.spawn(async move {
             api.add_to_queue(&uri, None).await?;
             let _ = tx.send(Msg::RefreshSoon);
@@ -1148,8 +1154,8 @@ impl App {
                 self.push_page(Page::new(
                     PageKind::Liked,
                     "liked".into(),
-                    "Liked Songs".into(),
-                    "Your liked songs".into(),
+                    tr("Liked Songs").into(),
+                    tr("Your liked songs").into(),
                 ));
                 let api = self.api.clone();
                 self.spawn(async move {
@@ -1368,7 +1374,7 @@ impl App {
         }
         match t.artists.first().filter(|a| !a.uri.is_empty()) {
             Some(a) => self.open_artist(&a.uri.clone(), &a.name.clone()),
-            None => self.error("This track has no artist page"),
+            None => self.error(tr("This track has no artist page")),
         }
     }
 
@@ -1378,7 +1384,7 @@ impl App {
         };
         match t.album.as_ref().filter(|a| !a.uri.is_empty()) {
             Some(a) => self.open_album(&a.uri.clone(), &a.name.clone()),
-            None => self.error("This track has no album page"),
+            None => self.error(tr("This track has no album page")),
         }
     }
 
@@ -1444,7 +1450,7 @@ impl App {
                     PageKind::Book => match continue_at(&tracks) {
                         Some(i) => self.play_chapters(&tracks, i),
                         None if tracks.is_empty() => {}
-                        None => self.error("No chapters left that you can play"),
+                        None => self.error(tr("No chapters left that you can play")),
                     },
                     // The newest episode, not the whole back catalogue.
                     PageKind::Show => {
@@ -1519,7 +1525,7 @@ impl App {
                     return Ok(Msg::RefreshSoon);
                 }
             }
-            Ok(Msg::Info("Press d to pick a device".into()))
+            Ok(Msg::Info(tr("Press d to pick a device").into()))
         });
     }
 
@@ -1536,6 +1542,35 @@ impl App {
             let _ = tx.send(Msg::RefreshSoon);
         });
         true
+    }
+
+    /// What the cats visualizer's cats should do, and what drives their
+    /// steps: beats when there's audio to follow, otherwise time.
+    pub fn cat_mood(&self) -> (crate::cats::Mood, u64) {
+        use crate::cats::Mood;
+        let ticks = self.started.elapsed().as_millis() as u64;
+        let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
+        let a = &self.analyzer;
+        if !playing {
+            return (Mood::Sleep, ticks / 1000);
+        }
+        if self.playing_chapter() {
+            return (Mood::Read, ticks / 400);
+        }
+        if self.playing_episode() {
+            return (Mood::Listen, ticks / 400);
+        }
+        // Music we can't hear (another device): a steady, easy dance.
+        if !a.active {
+            return (Mood::Groove, ticks / 500);
+        }
+        if a.tempo >= 1.7 && a.level >= 0.3 {
+            (Mood::Party, a.beats)
+        } else if a.tempo >= 0.6 {
+            (Mood::Groove, a.beats)
+        } else {
+            (Mood::Sway, ticks / 900)
+        }
     }
 
     /// True when audio comes from irie but there's no PCM to analyse.
@@ -1664,7 +1699,7 @@ impl App {
                 let mut st = TableState::default();
                 st.select(ds.iter().position(|d| d.is_active).or(Some(0)));
                 if ds.is_empty() {
-                    self.error("No devices found");
+                    self.error(tr("No devices found"));
                 } else {
                     self.devices = Some((ds, st));
                 }
@@ -1694,7 +1729,7 @@ impl App {
                 SpeakerEvent::Ready(id) => {
                     self.device_id = Some(id);
                     self.engine_error = None;
-                    self.info(format!("{} is ready to play", self.device_name));
+                    self.info(trf("{} is ready to play", &[&self.device_name]));
                     self.maybe_autoconnect();
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
@@ -1702,7 +1737,7 @@ impl App {
                         let _ = tx.send(Msg::RefreshSoon);
                     });
                 }
-                SpeakerEvent::NotReady => self.error("Web player went offline; reconnecting…"),
+                SpeakerEvent::NotReady => self.error(tr("Web player went offline; reconnecting…")),
                 SpeakerEvent::Changed => {
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
@@ -1725,7 +1760,7 @@ impl App {
                 SpeakerEvent::Exited => {
                     self.engine_error = Some("web player stopped".into());
                     self.device_id = None;
-                    self.error("The web player stopped; restart irie to play here");
+                    self.error(tr("The web player stopped; restart irie to play here"));
                 }
             },
         }
@@ -1762,9 +1797,9 @@ impl App {
         let next = crate::theme::th().name.next();
         crate::theme::set(next);
         self.load_cover();
-        self.info(format!(
-            "Theme: {0} (add theme = \"{0}\" to your config to keep it)",
-            next.label()
+        self.info(trf(
+            "Theme: {} (add theme = \"{}\" to your config to keep it)",
+            &[&next.label(), &next.label()],
         ));
     }
 
@@ -1987,7 +2022,7 @@ impl App {
                     }
                     KeyCode::Char('R') => {
                         self.load_books();
-                        self.info("Refreshing audiobooks");
+                        self.info(tr("Refreshing audiobooks"));
                         true
                     }
                     _ => false,
@@ -2008,7 +2043,7 @@ impl App {
                     }
                     KeyCode::Char('R') => {
                         self.load_shows();
-                        self.info("Refreshing podcasts");
+                        self.info(tr("Refreshing podcasts"));
                         true
                     }
                     _ => false,
@@ -2044,7 +2079,7 @@ impl App {
                     }
                     KeyCode::Char('R') => {
                         self.load_playlists();
-                        self.info("Refreshing playlists");
+                        self.info(tr("Refreshing playlists"));
                         true
                     }
                     _ => false,
@@ -2203,7 +2238,7 @@ impl App {
                 self.volume_input = None;
                 match v {
                     Ok(v) if v <= 100 => self.set_volume(v),
-                    Ok(_) | Err(_) => self.error("Volume goes from 0 to 100"),
+                    Ok(_) | Err(_) => self.error(tr("Volume goes from 0 to 100")),
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') => self.volume_input = None,
@@ -2224,7 +2259,7 @@ impl App {
                     self.devices = None;
                     if let Some(id) = d.id {
                         let api = self.api.clone();
-                        self.info(format!("Switching to {}", d.name));
+                        self.info(trf("Switching to {}", &[&d.name]));
                         let play = self.playback.as_ref().is_some_and(|p| p.is_playing);
                         self.command("transfer", async move { api.transfer(&id, play).await });
                     }

@@ -3,10 +3,12 @@ mod app;
 mod auth;
 #[cfg(target_os = "macos")]
 mod capture;
+mod cats;
 mod config;
 mod explore;
 mod history;
 mod hostproc;
+mod i18n;
 mod lyrics;
 mod oauth;
 mod tap;
@@ -144,6 +146,8 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
     let paths = Paths::new()?;
     let mut cfg = Config::load(&paths)?;
+    let lang = std::env::var("IRIE_LANG").ok();
+    i18n::set(i18n::Lang::choose(lang.as_deref().or(Some(&cfg.language))));
     if let Ok(name) = std::env::var("IRIE_DEVICE_NAME") {
         cfg.device_name = name;
     }

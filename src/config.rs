@@ -31,6 +31,9 @@ pub struct Config {
     pub touch_bar: bool,
     /// Color theme: see `ThemeName` ("dark", "ocean", "auto", ...).
     pub theme: crate::theme::ThemeName,
+    /// Language of irie's own words: "auto" (the system's), "en", "ja",
+    /// "zh-Hant" or "zh-Hans".
+    pub language: String,
 }
 
 impl Default for Config {
@@ -45,6 +48,7 @@ impl Default for Config {
             theme: crate::theme::ThemeName::Dark,
             history: true,
             touch_bar: true,
+            language: "auto".into(),
         }
     }
 }

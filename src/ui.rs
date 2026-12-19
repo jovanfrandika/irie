@@ -3,6 +3,7 @@
 use crate::api::{Device, Track, fmt_ms};
 use crate::app::{App, Item, Page, PageKind, Pane, SaveForm, Tab};
 use crate::explore::List;
+use crate::i18n::{pad, tr, trf, width};
 use crate::theme::{halftone_cell, th};
 use crate::visualizer::Mode;
 use ratatui::{
@@ -123,8 +124,8 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 Cell::from(d.kind.to_lowercase()).style(Style::new().fg(th().dim)),
                 Cell::from(
                     d.volume_percent
-                        .map(|v| format!("volume {v}%"))
-                        .unwrap_or_else(|| "volume fixed".into()),
+                        .map(|v| trf("volume {}%", &[&v]))
+                        .unwrap_or_else(|| tr("volume fixed").into()),
                 )
                 .style(Style::new().fg(th().dim)),
             ])
@@ -138,7 +139,7 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
                 Constraint::Length(12),
             ],
         )
-        .block(block("Devices · enter to switch"))
+        .block(block(tr("Devices · enter to switch")))
         .row_highlight_style(highlight());
         f.render_stateful_widget(t, area, st);
     }
@@ -162,7 +163,7 @@ fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
         let on = i == form.focus;
         let mut spans = vec![
             Span::styled(
-                format!("  {label:<10}"),
+                format!("  {}", pad(tr(label), 10)),
                 if on {
                     Style::new().fg(th().accent).bold()
                 } else {
@@ -179,14 +180,17 @@ fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
     lines.push(Line::from(""));
     let say = |s: String, c: Color| Line::from(Span::styled(format!("  {s}"), Style::new().fg(c)));
     match (&form.plays, form.range()) {
-        _ if form.busy => lines.push(say("Saving…".into(), th().accent)),
+        _ if form.busy => lines.push(say(tr("Saving…").into(), th().accent)),
         (_, Err(e)) => lines.push(say(e.to_string(), th().red)),
-        (None, _) => lines.push(say("Loading your plays…".into(), th().dim)),
+        (None, _) => lines.push(say(tr("Loading your plays…").into(), th().dim)),
         (Some(plays), Ok(range)) => {
             let songs = crate::history::unique(&range.pick(plays));
             let ms: u64 = songs.iter().map(|s| s.ms).sum();
             lines.push(say(
-                format!("{}: {} songs, {}", range.label(), songs.len(), fmt_ms(ms)),
+                trf(
+                    "{}: {} songs, {}",
+                    &[&range.label(), &songs.len(), &fmt_ms(ms)],
+                ),
                 if songs.is_empty() {
                     th().red
                 } else {
@@ -199,7 +203,7 @@ fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
             {
                 let t = chrono::DateTime::from_timestamp_millis(first.at).unwrap_or_default();
                 let t = t.with_timezone(&chrono::Local).format("%-d %b %H:%M");
-                lines.push(say(format!("irie's record starts {t}"), th().dim));
+                lines.push(say(trf("irie's record starts {}", &[&t]), th().dim));
             }
             let mine: Vec<_> = app
                 .library
@@ -212,16 +216,16 @@ fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
             let me = app.me.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
             lines.push(say(
                 match crate::history::find_own(&mine, me, &form.fields[2]) {
-                    _ if form.fields[2].trim().is_empty() => "Give the playlist a name".into(),
-                    Some(p) => format!("Adds to your playlist \"{}\"", p.name),
-                    None => "Creates a new private playlist".into(),
+                    _ if form.fields[2].trim().is_empty() => tr("Give the playlist a name").into(),
+                    Some(p) => trf("Adds to your playlist \"{}\"", &[&p.name]),
+                    None => tr("Creates a new private playlist").into(),
                 },
                 th().dim,
             ));
         }
     }
     f.render_widget(
-        Paragraph::new(lines).block(block("Save what you played · enter to save · esc")),
+        Paragraph::new(lines).block(block(tr("Save what you played · enter to save · esc"))),
         area,
     );
 }
@@ -229,21 +233,21 @@ fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let device = app.playback.as_ref().and_then(|p| p.device.as_ref());
     let (txt, color) = match (device, &app.engine_error) {
-        (_, Some(_)) => ("web player offline".to_string(), th().red),
+        (_, Some(_)) => (tr("web player offline").to_string(), th().red),
         (Some(d), _) if app.is_local() => (format!("♪ {}", d.name), th().accent),
         (Some(d), _) => (format!("⇢ {}", d.name), th().gold),
-        (None, _) if app.device_id.is_some() => (format!("♪ {} ready", app.device_name), th().dim),
+        (None, _) if app.device_id.is_some() => (trf("♪ {} ready", &[&app.device_name]), th().dim),
         (None, _) if app.speaker.is_some() => {
-            (format!("♪ starting {}…", app.device_name), th().dim)
+            (trf("♪ starting {}…", &[&app.device_name]), th().dim)
         }
-        (None, _) => ("no active device".to_string(), th().dim),
+        (None, _) => (tr("no active device").to_string(), th().dim),
     };
     const LOGO: u16 = 8;
     let style = |pick: &dyn Fn(Tab) -> &'static str| -> Vec<String> {
         Tab::ALL
             .iter()
             .map(|t| {
-                format!("{} {}", t.number(), pick(*t))
+                format!("{} {}", t.number(), tr(pick(*t)))
                     .trim_end()
                     .to_string()
             })
@@ -252,7 +256,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     // Each title has a space either side, and a divider between.
     let fits = |t: &[String], dev: u16| {
         let room = area.width.saturating_sub(LOGO + dev) as usize;
-        t.iter().map(|s| s.len() + 3).sum::<usize>() <= room
+        t.iter().map(|s| width(s) + 3).sum::<usize>() <= room
     };
     // Full titles if they fit, then short ones, then those without the device
     // (the volume line names it too), then only the open tab's.
@@ -302,15 +306,15 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     let text = app.showing_text();
     let mode = if text && app.playing_chapter() {
-        "audiobook"
+        tr("audiobook")
     } else if text && app.playing_episode() {
-        "podcast"
+        tr("podcast")
     } else if text {
-        "lyrics"
+        tr("lyrics")
     } else {
-        app.viz_mode.label()
+        tr(app.viz_mode.label())
     };
-    let outer = block(format!("Now Playing · {mode}"));
+    let outer = block(trf("Now Playing · {}", &[&mode]));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     let [info, viz] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(inner);
@@ -343,14 +347,13 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
         ],
         None => vec![
             Line::from(Span::styled(
-                "Nothing playing",
+                tr("Nothing playing"),
                 Style::new().fg(th().strong).bold(),
             )),
             Line::from(Span::styled(
-                format!(
+                trf(
                     "Pick something from Library ({}), Podcasts ({}) or Search (/).",
-                    Tab::Library.number(),
-                    Tab::Podcasts.number()
+                    &[&Tab::Library.number(), &Tab::Podcasts.number()],
                 ),
                 Style::new().fg(th().dim),
             )),
@@ -362,16 +365,19 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
         draw_lyrics(f, app, viz);
         return;
     }
+    if app.viz_mode == Mode::Cats {
+        return draw_cats(f, app, viz);
+    }
     let remote = app.playback.as_ref().is_some_and(|p| p.is_playing) && !app.is_local();
     if remote {
         let msg = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
-                "Playing on another device",
+                tr("Playing on another device"),
                 Style::new().fg(th().gold),
             )),
             Line::from(Span::styled(
-                "The visualizer reacts to audio played by irie. Press d to listen here.",
+                tr("The visualizer reacts to audio played by irie. Press d to listen here."),
                 Style::new().fg(th().dim),
             )),
         ])
@@ -384,7 +390,7 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
         let msg = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
-                "♪ playing through irie's web player",
+                tr("♪ playing through irie's web player"),
                 Style::new().fg(th().accent),
             )),
             Line::from(Span::styled(reason.to_string(), Style::new().fg(th().dim))),
@@ -447,6 +453,8 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
         }
+        // Drawn above, before the remote-device message.
+        Mode::Cats => {}
     }
 }
 
@@ -480,6 +488,34 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 
 /// The words for what's playing: lyrics, or a podcast's transcript or notes.
 /// Follows the audio when they're time-synced.
+/// Cats need no audio: on another device they dance to the clock.
+fn draw_cats(f: &mut Frame, app: &App, area: Rect) {
+    let (mood, step) = app.cat_mood();
+    let [caption, stage] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    f.render_widget(
+        Line::from(Span::styled(tr(mood.label()), Style::new().fg(th().dim)))
+            .alignment(Alignment::Center),
+        caption,
+    );
+    let colors = if th().halftone {
+        vec![th().fg]
+    } else {
+        vec![th().accent, th().gold, th().red, th().blue]
+    };
+    f.render_widget(
+        crate::cats::Cats {
+            mood,
+            step,
+            jump: app.analyzer.pulse > 0.6,
+            clock: step,
+            colors: &colors,
+            bg: th().bg,
+        },
+        stage,
+    );
+}
+
 fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
     use crate::lyrics::{Lyrics, current_line};
     let note = |text: &str| {
@@ -491,22 +527,24 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
         .wrap(Wrap { trim: true })
     };
     let Some(track) = app.playback.as_ref().and_then(|p| p.item.as_ref()) else {
-        return f.render_widget(note("Play something to see its lyrics."), area);
+        return f.render_widget(note(tr("Play something to see its lyrics.")), area);
     };
     let episode = track.is_episode();
     let chapter = track.is_chapter();
     let looking = if chapter {
-        "Loading…"
+        tr("Loading…")
     } else if episode {
-        "Looking for a transcript…"
+        tr("Looking for a transcript…")
     } else {
-        "Looking up lyrics…"
+        tr("Looking up lyrics…")
     };
     let lyrics = match app.lyrics.get(&track.uri) {
         Some(Some(l)) => l,
         None if app.lyrics_failed_for(&track.uri) => {
             return f.render_widget(
-                note("Couldn't reach the lyrics service. Press L twice to retry."),
+                note(tr(
+                    "Couldn't reach the lyrics service. Press L twice to retry.",
+                )),
                 area,
             );
         }
@@ -564,14 +602,14 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                 column,
             );
             if episode {
-                "transcript: from the podcast"
+                tr("transcript: from the podcast")
             } else {
-                "lyrics: lrclib.net"
+                tr("lyrics: lrclib.net")
             }
         }
         Lyrics::Plain(lines) => {
             let mut out = vec![Line::from(Span::styled(
-                "(not time-synced)",
+                tr("(not time-synced)"),
                 Style::new().fg(th().dim),
             ))];
             out.extend(plain(lines));
@@ -585,18 +623,18 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                 column,
             );
             if episode {
-                "transcript: from the podcast"
+                tr("transcript: from the podcast")
             } else {
-                "lyrics: lrclib.net"
+                tr("lyrics: lrclib.net")
             }
         }
         Lyrics::Notes(lines) => {
             let mut out = vec![
                 Line::from(Span::styled(
                     if chapter {
-                        "Audiobooks have no transcript. About this book (↑ ↓ to scroll):"
+                        tr("Audiobooks have no transcript. About this book (↑ ↓ to scroll):")
                     } else {
-                        "No published transcript. Episode notes (↑ ↓ to scroll):"
+                        tr("No published transcript. Episode notes (↑ ↓ to scroll):")
                     },
                     Style::new().fg(th().dim),
                 )),
@@ -609,26 +647,26 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                 column,
             );
             if chapter {
-                "description: Spotify"
+                tr("description: Spotify")
             } else {
-                "notes: Spotify"
+                tr("notes: Spotify")
             }
         }
         Lyrics::Instrumental => {
-            f.render_widget(note("♪ Instrumental"), column);
-            "lyrics: lrclib.net"
+            f.render_widget(note(tr("♪ Instrumental")), column);
+            tr("lyrics: lrclib.net")
         }
         Lyrics::NotFound if chapter => {
-            f.render_widget(note("Spotify has no description of this book."), column);
+            f.render_widget(note(tr("Spotify has no description of this book.")), column);
             ""
         }
         Lyrics::NotFound if episode => {
-            f.render_widget(note("No transcript or notes for this episode."), column);
+            f.render_widget(note(tr("No transcript or notes for this episode.")), column);
             ""
         }
         Lyrics::NotFound => {
-            f.render_widget(note("No lyrics found for this track."), column);
-            "lyrics: lrclib.net"
+            f.render_widget(note(tr("No lyrics found for this track.")), column);
+            tr("lyrics: lrclib.net")
         }
     };
     if area.height > 4 {
@@ -762,7 +800,7 @@ fn track_table<'a>(tracks: &'a [Track], current: Option<&'a str>, title: String)
         ],
     )
     .header(
-        Row::new(vec!["#", "Title", "Artist", "Album", "Time"])
+        Row::new(["#", "Title", "Artist", "Album", "Time"].map(tr))
             .style(Style::new().fg(th().dim).add_modifier(Modifier::ITALIC)),
     )
     .block(block(title))
@@ -784,7 +822,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     let rows = app.library.iter().map(|it| match it {
         Item::Liked => Row::new(vec![Line::from(vec![
             Span::styled("♥ ", Style::new().fg(th().red)),
-            Span::styled("Liked Songs", Style::new().fg(th().fg).bold()),
+            Span::styled(tr("Liked Songs"), Style::new().fg(th().fg).bold()),
         ])]),
         Item::Playlist(p) => Row::new(vec![Line::from(vec![
             Span::styled(p.name.clone(), Style::new().fg(th().fg)),
@@ -792,9 +830,9 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         ])]),
         _ => Row::new(vec![""]),
     });
-    let mut lb = block(format!(
+    let mut lb = block(trf(
         "Playlists ({})",
-        app.library.len().saturating_sub(1)
+        &[&app.library.len().saturating_sub(1)],
     ));
     if focus_left {
         lb = lb.border_style(Style::new().fg(th().accent));
@@ -811,17 +849,20 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
             let p = Paragraph::new(vec![
                 Line::from(""),
                 Line::from(Span::styled(
-                    "Enter  open playlist",
+                    tr("Enter  open playlist"),
                     Style::new().fg(th().dim),
                 )),
                 Line::from(Span::styled(
-                    "P      play playlist",
+                    tr("P      play playlist"),
                     Style::new().fg(th().dim),
                 )),
-                Line::from(Span::styled("R      refresh", Style::new().fg(th().dim))),
+                Line::from(Span::styled(
+                    tr("R      refresh"),
+                    Style::new().fg(th().dim),
+                )),
             ])
             .alignment(Alignment::Center)
-            .block(block("Tracks"));
+            .block(block(tr("Tracks")));
             f.render_widget(p, right);
         }
     }
@@ -855,7 +896,7 @@ fn draw_podcasts(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_explore(f: &mut Frame, app: &mut App, area: Rect) {
     let list = List::ALL
         .iter()
-        .map(|l| (l.title().to_string(), l.about().to_string()))
+        .map(|l| (tr(l.title()).to_string(), tr(l.about()).to_string()))
         .collect();
     draw_saved(
         f,
@@ -923,12 +964,16 @@ fn draw_saved(
         Layout::horizontal([Constraint::Percentage(32), Constraint::Min(20)]).areas(area);
     let loading = list.is_none();
     let list = list.unwrap_or_default();
-    let mut lb = block(format!("{} ({})", tab.title(), list.len()));
+    let mut lb = block(format!("{} ({})", tr(tab.title()), list.len()));
     if app.page().is_none() {
         lb = lb.border_style(Style::new().fg(th().accent));
     }
     if list.is_empty() {
-        let text = if loading { " Loading…" } else { text.empty };
+        let text = if loading {
+            format!(" {}", tr("Loading…"))
+        } else {
+            tr(text.empty).to_string()
+        };
         let p = Paragraph::new(text).fg(th().dim).wrap(Wrap { trim: false });
         f.render_widget(p.block(lb), left);
     } else {
@@ -957,11 +1002,11 @@ fn draw_saved(
             lines.extend(
                 text.hints
                     .iter()
-                    .map(|s| Line::from(Span::styled(*s, Style::new().fg(th().dim)))),
+                    .map(|s| Line::from(Span::styled(tr(s), Style::new().fg(th().dim)))),
             );
             let p = Paragraph::new(lines)
                 .alignment(Alignment::Center)
-                .block(block(text.page));
+                .block(block(tr(text.page)));
             f.render_widget(p, right);
         }
     }
@@ -969,7 +1014,8 @@ fn draw_saved(
 
 /// A playlist, album or artist page.
 fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) {
-    let outer = block(page.kind.label().to_lowercase()).border_style(Style::new().fg(th().accent));
+    let outer =
+        block(tr(page.kind.label()).to_lowercase()).border_style(Style::new().fg(th().accent));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     let [head, body] = Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(inner);
@@ -982,7 +1028,7 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         Paragraph::new(vec![
             Line::from(vec![
                 Span::styled(
-                    format!(" {} ", page.kind.label()),
+                    format!(" {} ", tr(page.kind.label())),
                     Style::new().fg(th().on_tag).bg(tag_color).bold(),
                 ),
                 Span::raw("  "),
@@ -996,11 +1042,17 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
         head,
     );
     if page.loading {
-        f.render_widget(Paragraph::new(" Loading…").fg(th().dim), body);
+        f.render_widget(
+            Paragraph::new(format!(" {}", tr("Loading…"))).fg(th().dim),
+            body,
+        );
         return;
     }
     if page.rows.is_empty() {
-        f.render_widget(Paragraph::new(" Nothing here.").fg(th().dim), body);
+        f.render_widget(
+            Paragraph::new(format!(" {}", tr("Nothing here."))).fg(th().dim),
+            body,
+        );
         return;
     }
     let artist_page = page.kind == PageKind::Artist;
@@ -1037,11 +1089,11 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
                 .style(Style::new().fg(th().muted)),
                 Cell::from(if show_page {
                     match &t.resume_point {
-                        _ if locked => "locked".to_string(),
-                        Some(r) if r.fully_played => "played".to_string(),
-                        _ if t.resume_ms() > 0 => format!(
+                        _ if locked => tr("locked").to_string(),
+                        Some(r) if r.fully_played => tr("played").to_string(),
+                        _ if t.resume_ms() > 0 => trf(
                             "{} left",
-                            fmt_ms(t.duration_ms.saturating_sub(t.resume_ms()))
+                            &[&fmt_ms(t.duration_ms.saturating_sub(t.resume_ms()))],
                         ),
                         _ => String::new(),
                     }
@@ -1061,18 +1113,18 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
             if mix {
                 Cell::from(a.artist_line()).style(Style::new().fg(th().muted))
             } else {
-                Cell::from(a.album_type.clone().unwrap_or_else(|| "album".into()))
+                Cell::from(tr(a.album_type.as_deref().unwrap_or("album")).to_string())
                     .style(Style::new().fg(th().blue))
             },
             Cell::from(match (&a.album_type, &a.release_date) {
-                (Some(kind), Some(date)) if mix => format!("{kind}, {date}"),
+                (Some(kind), Some(date)) if mix => format!("{}, {date}", tr(kind)),
                 _ => a.year().to_string(),
             })
             .style(Style::new().fg(th().dim)),
             Cell::from(
                 Line::from(
                     a.total_tracks
-                        .map(|t| format!("{t} tr"))
+                        .map(|t| trf("{} tr", &[&t]))
                         .unwrap_or_default(),
                 )
                 .alignment(Alignment::Right),
@@ -1084,26 +1136,32 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
     let header = if artist_page {
         vec![
             "#",
-            "Popular tracks, then albums",
-            "Artist",
-            "Album / year",
+            tr("Popular tracks, then albums"),
+            tr("Artist"),
+            tr("Album / year"),
             "",
         ]
     } else if page.kind == PageKind::Show {
-        vec!["#", "Episode", "Released", "Progress", "Time"]
+        vec![
+            "#",
+            tr("Episode"),
+            tr("Released"),
+            tr("Progress"),
+            tr("Time"),
+        ]
     } else if page.kind == PageKind::Book {
-        vec!["#", "Chapter", "", "Progress", "Time"]
+        vec!["#", tr("Chapter"), "", tr("Progress"), tr("Time")]
     } else {
         vec![
             "#",
-            "Title",
-            "Artist",
+            tr("Title"),
+            tr("Artist"),
             if page.kind == PageKind::Album {
                 ""
             } else {
-                "Album"
+                tr("Album")
             },
-            "Time",
+            tr("Time"),
         ]
     };
     // Episode titles are long; their other columns are short and fixed.
@@ -1134,7 +1192,7 @@ fn draw_page(f: &mut Frame, page: &mut Page, current: Option<&str>, area: Rect) 
 fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
     let [input, results] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
-    let mut ib = block("Search");
+    let mut ib = block(tr("Search"));
     if app.search_editing {
         ib = ib.border_style(Style::new().fg(th().accent));
     }
@@ -1146,7 +1204,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
         spans.push(Span::styled("▏", Style::new().fg(th().accent)));
     } else if app.search_input.is_empty() {
         spans.push(Span::styled(
-            "press / or i to type",
+            tr("press / or i to type"),
             Style::new().fg(th().dim),
         ));
     }
@@ -1154,9 +1212,9 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
 
     if app.searching {
         f.render_widget(
-            Paragraph::new("Searching…")
+            Paragraph::new(tr("Searching…"))
                 .fg(th().dim)
-                .block(block("Results")),
+                .block(block(tr("Results"))),
             results,
         );
         return;
@@ -1211,14 +1269,14 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
                     .as_ref()
                     .map(|o| o.name().to_string())
                     .unwrap_or_default(),
-                format!("{} tracks", p.total()),
+                trf("{} tracks", &[&p.total()]),
             ),
             Item::Show(s) => (
                 "podcast",
                 th().gold,
                 s.name.clone(),
                 s.publisher.clone(),
-                format!("{} eps", s.total_episodes),
+                trf("{} eps", &[&s.total_episodes]),
             ),
             Item::Book(b) => (
                 "audiobook",
@@ -1226,14 +1284,14 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
                 b.name.clone(),
                 b.author_line(),
                 b.total_chapters
-                    .map(|n| format!("{n} ch"))
+                    .map(|n| trf("{} ch", &[&n]))
                     .unwrap_or_default(),
             ),
             Item::Liked => ("", th().dim, String::new(), String::new(), String::new()),
         };
         let playing = matches!(it, Item::Track(t) if Some(&t.uri) == cur.as_ref());
         Row::new(vec![
-            Cell::from(kind).style(Style::new().fg(color)),
+            Cell::from(tr(kind)).style(Style::new().fg(color)),
             Cell::from(name).style(if playing {
                 Style::new().fg(th().accent).bold()
             } else {
@@ -1253,7 +1311,7 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Length(10),
         ],
     )
-    .block(block(format!("Results ({})", app.search_results.len())))
+    .block(block(trf("Results ({})", &[&app.search_results.len()])))
     .row_highlight_style(highlight());
     f.render_stateful_widget(t, results, &mut app.search_state);
 }
@@ -1270,10 +1328,13 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
             Span::styled(t.name.clone(), Style::new().fg(th().strong).bold()),
             Span::styled(format!("  {}", t.artist_line()), Style::new().fg(th().dim)),
         ]),
-        None => Line::from(Span::styled(" Nothing playing", Style::new().fg(th().dim))),
+        None => Line::from(Span::styled(
+            format!(" {}", tr("Nothing playing")),
+            Style::new().fg(th().dim),
+        )),
     };
-    f.render_widget(Paragraph::new(now_line).block(block("Now")), now);
-    let t = track_table(&list, None, format!("Up next ({})", list.len()));
+    f.render_widget(Paragraph::new(now_line).block(block(tr("Now"))), now);
+    let t = track_table(&list, None, trf("Up next ({})", &[&list.len()]));
     let mut st: TableState = app.queue_state;
     f.render_stateful_widget(t, rest, &mut st);
     app.queue_state = st;
@@ -1282,9 +1343,22 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
     let [left, right] =
         Layout::horizontal([Constraint::Percentage(38), Constraint::Min(30)]).areas(area);
+    let keys = [
+        "username",
+        "plan",
+        "country",
+        "followers",
+        "email",
+        "playlists",
+        "liked songs",
+        "albums",
+        "shows",
+        "following",
+    ];
+    let key_w = keys.iter().map(|k| width(tr(k))).max().unwrap_or(0) + 1;
     let kv = |k: &str, v: String| {
         Line::from(vec![
-            Span::styled(format!("{k:<12}"), Style::new().fg(th().dim)),
+            Span::styled(pad(tr(k), key_w), Style::new().fg(th().dim)),
             Span::styled(v, Style::new().fg(th().fg)),
         ])
     };
@@ -1313,7 +1387,7 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
             l
         }
         None => vec![Line::from(Span::styled(
-            "Loading…",
+            tr("Loading…"),
             Style::new().fg(th().dim),
         ))],
     };
@@ -1345,7 +1419,7 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
     let card_h = (lines.len() as u16 + 2).max(5);
     let [card, artists] =
         Layout::vertical([Constraint::Length(card_h), Constraint::Min(3)]).areas(left);
-    f.render_widget(Paragraph::new(lines).block(block("Profile")), card);
+    f.render_widget(Paragraph::new(lines).block(block(tr("Profile"))), card);
 
     let rows = app.top_artists.iter().enumerate().map(|(i, a)| {
         Row::new(vec![
@@ -1363,7 +1437,7 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Percentage(45),
         ],
     );
-    let title = format!("Top artists · {}", app.top_range.label());
+    let title = trf("Top artists · {}", &[&tr(app.top_range.label())]);
     let t = pane(t, title, app.pane == Pane::Artists);
     f.render_stateful_widget(t, artists, &mut app.artists_state);
 
@@ -1371,11 +1445,14 @@ fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
         Layout::vertical([Constraint::Percentage(60), Constraint::Min(4)]).areas(right);
     let cur = current_uri(app);
     let t = track_table(&app.top_tracks, cur.as_deref(), String::new());
-    let title = format!("Top tracks · {} · t to change", app.top_range.label());
+    let title = trf(
+        "Top tracks · {} · t to change",
+        &[&tr(app.top_range.label())],
+    );
     let t = pane(t, title, app.pane == Pane::Tracks);
     f.render_stateful_widget(t, top, &mut app.profile_state);
     let t = track_table(&app.recent, cur.as_deref(), String::new());
-    let t = pane(t, "Recently played".into(), app.pane == Pane::Recent);
+    let t = pane(t, tr("Recently played").into(), app.pane == Pane::Recent);
     f.render_stateful_widget(t, recent, &mut app.recent_state);
 }
 
@@ -1394,19 +1471,19 @@ fn pane(t: Table<'_>, title: String, focused: bool) -> Table<'_> {
 fn volume_line(d: &Device) -> Line<'static> {
     const CELLS: usize = 10;
     let dim = Style::new().fg(th().dim);
-    let name = Span::styled(format!(" on {} ", d.name), dim);
+    let name = Span::styled(format!(" {} ", trf("on {}", &[&d.name])), dim);
     let Some(v) = d.volume_percent else {
-        return Line::from(vec![Span::styled("Volume can't be changed", dim), name]);
+        return Line::from(vec![Span::styled(tr("Volume can't be changed"), dim), name]);
     };
     // Any sound at all shows at least one cell.
     let on = (v as usize * CELLS).div_ceil(100).min(CELLS);
     let value = if v == 0 {
-        "muted".to_string()
+        tr("muted").to_string()
     } else {
         format!("{v}%")
     };
     Line::from(vec![
-        Span::styled("Volume ", dim),
+        Span::styled(format!("{} ", tr("Volume")), dim),
         Span::styled("━".repeat(on), Style::new().fg(th().accent)),
         Span::styled("─".repeat(CELLS - on), Style::new().fg(th().faint)),
         Span::styled(format!(" {value}"), Style::new().fg(th().strong).bold()),
@@ -1444,7 +1521,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(th().muted),
             ));
         }
-        None => left.push(Span::styled("Not playing", Style::new().fg(th().dim))),
+        None => left.push(Span::styled(tr("Not playing"), Style::new().fg(th().dim))),
     }
     let shuffle = pb.is_some_and(|p| p.shuffle_state);
     let repeat = pb.map(|p| p.repeat_state.as_str()).unwrap_or("off");
@@ -1456,18 +1533,21 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
         }
     };
     let right = Line::from(vec![
-        Span::styled("⇄ shuffle  ", on(shuffle)),
+        Span::styled(format!("⇄ {}  ", tr("shuffle")), on(shuffle)),
         Span::styled(
-            if repeat == "track" {
-                "↻ track "
-            } else {
-                "↻ repeat "
-            },
+            format!(
+                "↻ {} ",
+                tr(if repeat == "track" { "track" } else { "repeat" })
+            ),
             on(repeat != "off"),
         ),
     ])
     .alignment(Alignment::Right);
-    let [ll, lr] = Layout::horizontal([Constraint::Min(10), Constraint::Length(22)]).areas(l1);
+    let [ll, lr] = Layout::horizontal([
+        Constraint::Min(10),
+        Constraint::Length(right.width() as u16 + 1),
+    ])
+    .areas(l1);
     f.render_widget(Line::from(left), ll);
     f.render_widget(right, lr);
 
@@ -1519,7 +1599,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     l3s.extend(meter);
     if !ctx.is_empty() {
         l3s.push(Span::styled(
-            format!("   from {ctx}"),
+            format!("   {}", trf("from {}", &[&tr(&ctx)])),
             Style::new().fg(th().dim),
         ));
     }
@@ -1541,9 +1621,15 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if let Some(typed) = &app.volume_input {
         let line = Line::from(vec![
-            Span::styled(" Volume (0-100): ", Style::new().fg(th().accent)),
+            Span::styled(
+                format!(" {}: ", tr("Volume (0-100)")),
+                Style::new().fg(th().accent),
+            ),
             Span::styled(format!("{typed}▏"), Style::new().fg(th().strong)),
-            Span::styled("  enter to set, esc to cancel", Style::new().fg(th().dim)),
+            Span::styled(
+                format!("  {}", tr("enter to set, esc to cancel")),
+                Style::new().fg(th().dim),
+            ),
         ]);
         return f.render_widget(line, area);
     }
@@ -1626,7 +1712,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in hints.iter().chain(&[("?", "help"), ("q", "quit")]) {
         spans.push(Span::styled(*k, Style::new().fg(th().accent)));
-        spans.push(Span::styled(format!(" {d}  "), Style::new().fg(th().dim)));
+        spans.push(Span::styled(
+            format!(" {}  ", tr(d)),
+            Style::new().fg(th().dim),
+        ));
     }
     f.render_widget(Line::from(spans), area);
 }
@@ -1659,23 +1748,24 @@ fn draw_help(f: &mut Frame) {
         ("P", "play the whole page"),
         ("esc", "back"),
     ];
-    let area = popup(f.area(), 50, rows.len() as u16 + 2);
+    let wide = rows.iter().map(|(_, d)| width(tr(d))).max().unwrap_or(0);
+    let area = popup(f.area(), (wide as u16 + 20).max(50), rows.len() as u16 + 2);
     f.render_widget(Clear, area);
     let lines: Vec<Line> = rows
         .iter()
         .map(|(k, d)| {
             if d.is_empty() {
-                Line::from(Span::styled(*k, Style::new().fg(th().gold).bold()))
+                Line::from(Span::styled(tr(k), Style::new().fg(th().gold).bold()))
             } else {
                 Line::from(vec![
                     Span::styled(format!("  {k:<14}"), Style::new().fg(th().accent)),
-                    Span::styled(*d, Style::new().fg(th().fg)),
+                    Span::styled(tr(d), Style::new().fg(th().fg)),
                 ])
             }
         })
         .collect();
     f.render_widget(
-        Paragraph::new(lines).block(block("Keys · any key to close")),
+        Paragraph::new(lines).block(block(tr("Keys · any key to close"))),
         area,
     );
 }
@@ -1930,7 +2020,7 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             for tab in Tab::ALL {
                 app.tab = tab;
-                for mode in [Mode::Bars, Mode::Mirror, Mode::Wave] {
+                for mode in [Mode::Bars, Mode::Mirror, Mode::Wave, Mode::Cats] {
                     app.viz_mode = mode;
                     term.draw(|f| draw(f, &mut app)).unwrap();
                 }
@@ -1957,7 +2047,7 @@ mod tests {
                 continue;
             }
             for tab in Tab::ALL {
-                for mode in [Mode::Bars, Mode::Mirror, Mode::Wave] {
+                for mode in [Mode::Bars, Mode::Mirror, Mode::Wave, Mode::Cats] {
                     for popup in ["", "help", "devices"] {
                         app.tab = tab;
                         app.viz_mode = mode;
@@ -2392,7 +2482,7 @@ mod tests {
             })
             .collect();
         for theme in crate::theme::ThemeName::ALL {
-            for mode in [Mode::Bars, Mode::Mirror, Mode::Wave] {
+            for mode in [Mode::Bars, Mode::Mirror, Mode::Wave, Mode::Cats] {
                 crate::theme::set(theme);
                 app.viz_mode = mode;
                 app.analyzer = Default::default();
