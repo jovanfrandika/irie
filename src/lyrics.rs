@@ -4,7 +4,9 @@
 
 use crate::api::Track;
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 const BASE: &str = "https://lrclib.net/api";
@@ -23,6 +25,13 @@ pub enum Lyrics {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Record {
+    id: i64,
+    #[serde(rename = "trackName")]
+    track: String,
+    #[serde(rename = "artistName")]
+    artist: String,
+    #[serde(rename = "albumName")]
+    album: String,
     duration: Option<f64>,
     instrumental: bool,
     #[serde(rename = "plainLyrics")]
@@ -104,10 +113,95 @@ pub fn client() -> reqwest::Client {
         .expect("http client")
 }
 
-/// Look up lyrics for a track: exact match first, then a search.
-pub async fn fetch(track: &Track) -> Result<Lyrics> {
+/// One search result, with its lyrics.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub id: i64,
+    pub track: String,
+    pub artist: String,
+    pub album: String,
+    /// Length in seconds.
+    pub secs: Option<f64>,
+    pub lyrics: Lyrics,
+}
+
+/// Search LRCLIB for anything matching `q` (title, artist, or both).
+pub async fn search(q: &str) -> Result<Vec<Found>> {
+    let results: Vec<Record> = client()
+        .get(format!("{BASE}/search"))
+        .query(&[("q", q)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(results
+        .into_iter()
+        .filter(|r| r.id > 0)
+        .map(|r| Found {
+            id: r.id,
+            track: r.track.clone(),
+            artist: r.artist.clone(),
+            album: r.album.clone(),
+            secs: r.duration,
+            lyrics: r.into_lyrics(),
+        })
+        .collect())
+}
+
+/// Lyrics a song is tied to, chosen by the user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Binding {
+    /// The LRCLIB record.
+    pub id: i64,
+    /// What the user picked, so the file makes sense to a person.
+    #[serde(default)]
+    pub track: String,
+    #[serde(default)]
+    pub artist: String,
+}
+
+/// Spotify track URI to the lyrics chosen for it, kept in `lyrics.json`.
+pub type Bindings = HashMap<String, Binding>;
+
+pub fn load_bindings(file: &Path) -> Bindings {
+    std::fs::read(file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_bindings(file: &Path, bindings: &Bindings) -> Result<()> {
+    use std::io::Write;
+    let tmp = file.with_extension("tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&tmp)?
+        .write_all(&serde_json::to_vec_pretty(bindings)?)?;
+    std::fs::rename(&tmp, file)?;
+    Ok(())
+}
+
+/// Look up lyrics for a track: the ones the user chose, else an exact
+/// match, else a search.
+pub async fn fetch(track: &Track, bound: Option<i64>) -> Result<Lyrics> {
     if track.is_episode() {
         return crate::transcript::fetch(track).await;
+    }
+    if let Some(id) = bound {
+        let r: Record = client()
+            .get(format!("{BASE}/get/{id}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        return Ok(r.into_lyrics());
     }
     if track.is_local {
         return Ok(Lyrics::NotFound);
@@ -220,7 +314,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        match fetch(&t).await.unwrap() {
+        let found = search("three little birds bob marley").await.unwrap();
+        assert!(!found.is_empty());
+        assert!(matches!(
+            fetch(&t, Some(found[0].id)).await.unwrap(),
+            Lyrics::Synced(_)
+        ));
+        match fetch(&t, None).await.unwrap() {
             Lyrics::Synced(l) => {
                 println!("{} synced lines, first: {:?}", l.len(), l.first());
                 assert!(l.len() > 10);

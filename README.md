@@ -35,7 +35,9 @@ terminal.
   podcasts, read along with audiobooks and sleep when nothing plays.
 - **Lyrics**: press `L` for time-synced lyrics that follow the song, from
   [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
-  track's title, artist, album and length are sent to look them up.
+  track's title, artist, album and length are sent to look them up. Wrong or
+  missing? `F` searches LRCLIB and remembers the lyrics you pick for that
+  song, in `lyrics.json` on this computer.
 - **Podcasts**: the shows you follow, with release dates, progress and resume.
   Now Playing shows an episode's transcript if the podcast publishes one in
   its feed, following the audio when it's timed, or the episode notes if not.
@@ -151,6 +153,9 @@ irie logout
 | `v` | cycle visualizer style |
 | `T` | cycle color theme |
 | `L` | switch between the visualizer and lyrics / transcript |
+| `↑` `↓` | (lyrics) scroll; synced lyrics follow the song again after a few seconds |
+| `f` | (lyrics) follow the song, or stay put |
+| `F` | find the right lyrics for the song and remember the pick |
 | `/` | search |
 | `j` `k` `↑` `↓` `g` `G` | move in lists |
 | `enter` | play / open |

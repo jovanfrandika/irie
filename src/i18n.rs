@@ -132,6 +132,155 @@ pub fn pad(s: &str, cols: usize) -> String {
 /// English, then Japanese, Traditional Chinese and Simplified Chinese.
 static STRINGS: &[(&str, [&str; 3])] = &[
     (
+        "Lyrics follow the song",
+        [
+            "歌詞は曲に合わせて進みます",
+            "歌詞會跟著歌曲捲動",
+            "歌词会跟着歌曲滚动",
+        ],
+    ),
+    (
+        "Lyrics stay put; ↑ ↓ to scroll, f to follow again",
+        [
+            "歌詞を固定しました。↑ ↓ でスクロール、f で再び追従",
+            "歌詞已固定；按 ↑ ↓ 捲動，按 f 恢復跟隨",
+            "歌词已固定；按 ↑ ↓ 滚动，按 f 恢复跟随",
+        ],
+    ),
+    (
+        "Play a song first",
+        [
+            "先に曲を再生してください",
+            "請先播放一首歌",
+            "请先播放一首歌",
+        ],
+    ),
+    (
+        "Podcasts and audiobooks don't have lyrics to pick",
+        [
+            "ポッドキャストとオーディオブックには選べる歌詞がありません",
+            "Podcast 和有聲書沒有可選的歌詞",
+            "播客和有声书没有可选的歌词",
+        ],
+    ),
+    (
+        "Saved: this song will always use these lyrics",
+        [
+            "保存しました。この曲では常にこの歌詞を使います",
+            "已儲存：這首歌之後都會使用這份歌詞",
+            "已保存：这首歌以后都会使用这份歌词",
+        ],
+    ),
+    (
+        "Back to finding lyrics automatically",
+        [
+            "歌詞の自動検索に戻しました",
+            "已恢復自動尋找歌詞",
+            "已恢复自动查找歌词",
+        ],
+    ),
+    (
+        "Couldn't save your lyrics choice: {}",
+        [
+            "歌詞の選択を保存できませんでした: {}",
+            "無法儲存你選的歌詞：{}",
+            "无法保存你选的歌词：{}",
+        ],
+    ),
+    (
+        "Couldn't search for lyrics: {}",
+        [
+            "歌詞を検索できませんでした: {}",
+            "無法搜尋歌詞：{}",
+            "无法搜索歌词：{}",
+        ],
+    ),
+    (
+        "Find lyrics · enter to search or pick · esc",
+        [
+            "歌詞を探す · Enter で検索/決定 · Esc",
+            "尋找歌詞 · 按 Enter 搜尋或選擇 · Esc",
+            "查找歌词 · 按 Enter 搜索或选择 · Esc",
+        ],
+    ),
+    (
+        "Nothing found. Try fewer words, or just the title.",
+        [
+            "見つかりませんでした。単語を減らすか、曲名だけで試してください。",
+            "找不到結果。試著減少關鍵字，或只輸入歌名。",
+            "没有找到。试着减少关键词，或只输入歌名。",
+        ],
+    ),
+    (
+        "{} results · the song is {} long",
+        [
+            "{} 件 · この曲の長さは {}",
+            "{} 個結果 · 這首歌長 {}",
+            "{} 个结果 · 这首歌长 {}",
+        ],
+    ),
+    ("synced", ["同期", "同步", "同步"]),
+    ("plain", ["テキスト", "純文字", "纯文本"]),
+    ("instrumental", ["インスト", "純音樂", "纯音乐"]),
+    ("empty", ["なし", "無內容", "无内容"]),
+    (
+        "Use automatic lookup",
+        ["自動検索に戻す", "改回自動尋找", "改回自动查找"],
+    ),
+    (
+        "not following the song · f to follow",
+        [
+            "曲に追従していません · f で追従",
+            "未跟隨歌曲 · 按 f 跟隨",
+            "未跟随歌曲 · 按 f 跟随",
+        ],
+    ),
+    ("scroll", ["スクロール", "捲動", "滚动"]),
+    ("stop following", ["追従をやめる", "停止跟隨", "停止跟随"]),
+    ("follow", ["追従", "跟隨", "跟随"]),
+    ("find lyrics", ["歌詞を探す", "尋找歌詞", "查找歌词"]),
+    ("visualizer", ["ビジュアライザー", "視覺化", "可视化"]),
+    (
+        "find and pick the right lyrics",
+        [
+            "正しい歌詞を探して選ぶ",
+            "尋找並選擇正確的歌詞",
+            "查找并选择正确的歌词",
+        ],
+    ),
+    (
+        "lyrics follow the song, or stay put",
+        [
+            "歌詞の追従 / 固定を切り替え",
+            "歌詞跟隨歌曲或固定",
+            "歌词跟随歌曲或固定",
+        ],
+    ),
+    (
+        "No lyrics for this song, so here's the visualizer",
+        [
+            "この曲には歌詞がないので、ビジュアライザーを表示しています",
+            "這首歌沒有歌詞，所以顯示視覺化效果",
+            "这首歌没有歌词，所以显示可视化效果",
+        ],
+    ),
+    (
+        "♪ Instrumental, so here's the visualizer",
+        [
+            "♪ インストゥルメンタルなので、ビジュアライザーを表示しています",
+            "♪ 純音樂，所以顯示視覺化效果",
+            "♪ 纯音乐，所以显示可视化效果",
+        ],
+    ),
+    (
+        "back to the song in a few seconds",
+        [
+            "数秒で曲の位置に戻ります",
+            "幾秒後回到目前歌詞",
+            "几秒后回到当前歌词",
+        ],
+    ),
+    (
         "History is off: remove history = false from your config",
         [
             "再生履歴がオフです。設定の history = false を削除してください",

@@ -422,6 +422,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     }
     app.history_file = cfg.history.then(|| paths.history_file());
     app.explore_file = Some(paths.explore_file());
+    app.use_lyrics_file(paths.lyrics_file());
     app.startup();
 
     let mut terminal = ratatui::init();

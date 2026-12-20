@@ -86,6 +86,10 @@ impl Paths {
         self.config_dir.join("explore.json")
     }
 
+    pub fn lyrics_file(&self) -> PathBuf {
+        self.config_dir.join("lyrics.json")
+    }
+
     pub fn token_file(&self) -> PathBuf {
         self.config_dir.join("token.json")
     }

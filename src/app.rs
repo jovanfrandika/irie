@@ -196,6 +196,8 @@ impl SaveForm {
 pub enum Msg {
     /// A volume request finished; `Some` says why it failed.
     VolumeSent(Option<String>),
+    /// A seek finished; `Some` says why it failed.
+    SeekSent(Option<String>),
     /// Recorded plays, for the open form.
     Plays(Vec<Play>),
     /// A playlist was saved, or it failed (the form stays open).
@@ -224,8 +226,15 @@ pub enum Msg {
     Queued,
     Lyrics {
         uri: String,
+        /// The pick it was looked up with, if any.
+        bound: Option<i64>,
         lyrics: Option<crate::lyrics::Lyrics>,
     },
+    /// Search results for the lyrics picker, for a query.
+    LyricsFound(
+        String,
+        std::result::Result<Vec<crate::lyrics::Found>, String>,
+    ),
     Info(String),
     Error(String),
     Speaker(SpeakerEvent),
@@ -243,7 +252,7 @@ pub struct App {
 
     pub playback: Option<PlaybackState>,
     playback_at: Instant,
-    pending_seek: Option<(u64, Instant)>,
+    seek: SeekControl,
 
     pub me: Option<User>,
     pub counts: Option<crate::api::LibraryCounts>,
@@ -317,11 +326,77 @@ pub struct App {
     /// Show the transcript instead of the visualizer during podcasts.
     pub show_transcript: bool,
     /// Scroll position in text that does not follow the audio (notes).
-    pub text_scroll: u16,
+    pub text_scroll: i32,
+    /// When the words were last scrolled by hand.
+    scrolled_at: Option<Instant>,
+    /// Synced lyrics keep the current line in view (`f` turns it off).
+    pub lyrics_follow: bool,
+    /// The line held in view while not following.
+    pub held_line: Option<usize>,
+    /// Lyrics the user picked for songs, and where they're kept.
+    pub lyrics_bindings: crate::lyrics::Bindings,
+    lyrics_file: Option<std::path::PathBuf>,
+    /// The "find lyrics" popup (`F`).
+    pub picker: Option<LyricsPicker>,
     /// Last track whose lookup failed (not retried until it changes or L).
     lyrics_failed: Option<String>,
     /// Lyrics per track URI; `None` while loading or after a failed lookup.
     pub lyrics: std::collections::HashMap<String, Option<crate::lyrics::Lyrics>>,
+}
+
+/// Searching LRCLIB for the right lyrics for a song.
+pub struct LyricsPicker {
+    pub uri: String,
+    /// The song's length, to show how close each result is.
+    pub secs: u64,
+    pub query: String,
+    /// The query the results are for.
+    pub searched: String,
+    /// `None` while searching.
+    pub results: Option<Vec<crate::lyrics::Found>>,
+    pub state: TableState,
+    /// The song already has lyrics picked: offer to go back to automatic.
+    pub bound: bool,
+}
+
+impl LyricsPicker {
+    /// Rows: the results, then "automatic" if the song has a pick.
+    pub fn rows(&self) -> usize {
+        self.results.as_ref().map_or(0, Vec::len) + self.bound as usize
+    }
+}
+
+/// Where the user last seeked to, and whether Spotify has been told.
+#[derive(Default)]
+struct SeekControl {
+    /// The position chosen, and when.
+    target: Option<(u64, Instant)>,
+    sending: bool,
+    /// Seeked again while a request was out.
+    again: bool,
+    /// The track it was for.
+    uri: String,
+}
+
+impl SeekControl {
+    const HOLD: Duration = Duration::from_secs(4);
+    /// A report this close to where we expect to be means the seek landed.
+    const CLOSE_MS: u64 = 1_500;
+
+    /// Where playback should be now, while that's still fresher than what
+    /// Spotify reports.
+    fn expected(&self, playing: bool) -> Option<u64> {
+        let (ms, at) = self
+            .target
+            .filter(|(_, at)| self.sending || at.elapsed() < Self::HOLD)?;
+        Some(
+            ms + if playing {
+                at.elapsed().as_millis() as u64
+            } else {
+                0
+            },
+        )
+    }
 }
 
 /// The volume the user last chose, and whether Spotify has been told.
@@ -430,7 +505,7 @@ impl App {
             help: false,
             playback: None,
             playback_at: Instant::now(),
-            pending_seek: None,
+            seek: SeekControl::default(),
             me: None,
             counts: None,
             top_range: TimeRange::Short,
@@ -483,6 +558,12 @@ impl App {
             show_lyrics: false,
             show_transcript: true,
             text_scroll: 0,
+            scrolled_at: None,
+            lyrics_follow: true,
+            held_line: None,
+            lyrics_bindings: Default::default(),
+            lyrics_file: None,
+            picker: None,
             lyrics_failed: None,
             lyrics: Default::default(),
         }
@@ -826,8 +907,9 @@ impl App {
         }
         self.lyrics.insert(track.uri.clone(), None);
         let tx = self.tx.clone();
+        let bound = self.lyrics_bindings.get(&track.uri).map(|b| b.id);
         tokio::spawn(async move {
-            let lyrics = match crate::lyrics::fetch(&track).await {
+            let lyrics = match crate::lyrics::fetch(&track, bound).await {
                 Ok(l) => Some(l),
                 Err(e) => {
                     log::warn!("lyrics lookup for {} failed: {e:#}", track.uri);
@@ -836,6 +918,7 @@ impl App {
             };
             let _ = tx.send(Msg::Lyrics {
                 uri: track.uri,
+                bound,
                 lyrics,
             });
         });
@@ -910,14 +993,12 @@ impl App {
     }
 
     pub fn progress_ms(&self) -> u64 {
-        if let Some((ms, at)) = self.pending_seek
-            && at.elapsed() < Duration::from_secs(2)
-        {
-            return ms;
-        }
         let Some(pb) = &self.playback else { return 0 };
-        let base = pb.progress_ms.unwrap_or(0);
         let dur = pb.item.as_ref().map(|t| t.duration_ms).unwrap_or(u64::MAX);
+        if let Some(ms) = self.seek.expected(pb.is_playing) {
+            return ms.min(dur);
+        }
+        let base = pb.progress_ms.unwrap_or(0);
         if pb.is_playing {
             (base + self.playback_at.elapsed().as_millis() as u64).min(dur)
         } else {
@@ -977,13 +1058,247 @@ impl App {
     fn seek_by(&mut self, delta_ms: i64) {
         let Some(pb) = &self.playback else { return };
         let dur = pb.item.as_ref().map(|t| t.duration_ms).unwrap_or(0);
+        let uri = pb.item.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
         let pos = (self.progress_ms() as i64 + delta_ms).clamp(0, dur as i64) as u64;
-        self.pending_seek = Some((pos, Instant::now()));
-        if self.speaker_cmd("seek", serde_json::json!(pos)) {
+        self.seek.target = Some((pos, Instant::now()));
+        self.seek.uri = uri;
+        if self.seek.sending {
+            self.seek.again = true;
+        } else {
+            self.send_seek();
+        }
+    }
+
+    /// One seek at a time, always to the latest position, so quick presses
+    /// can't land out of order.
+    fn send_seek(&mut self) {
+        let pos = self.progress_ms();
+        self.seek.sending = true;
+        self.seek.again = false;
+        let speaker = self.speaker.clone().filter(|_| self.is_local());
+        let api = self.api.clone();
+        self.spawn(async move {
+            let error = match speaker {
+                Some(sp) => {
+                    sp.command("seek", serde_json::json!(pos)).await;
+                    None
+                }
+                None => api.seek(pos).await.err().map(|e| format!("seek: {e:#}")),
+            };
+            Ok(Msg::SeekSent(error))
+        });
+    }
+
+    fn on_seek_sent(&mut self, error: Option<String>) {
+        self.seek.sending = false;
+        if let Some(e) = error {
+            self.seek = SeekControl::default();
+            self.error(e);
+            return self.refresh_playback();
+        }
+        if self.seek.again {
+            return self.send_seek();
+        }
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let _ = tx.send(Msg::RefreshSoon);
+        });
+    }
+
+    /// Spotify can report the old position for a moment after a seek; keep
+    /// the chosen one until a report agrees with it.
+    fn keep_seek(&mut self) {
+        let Some(pb) = &self.playback else { return };
+        let uri = pb.item.as_ref().map(|t| t.uri.as_str()).unwrap_or_default();
+        if uri != self.seek.uri {
+            self.seek.target = None;
             return;
         }
-        let api = self.api.clone();
-        self.command("seek", async move { api.seek(pos).await });
+        let Some(want) = self.seek.expected(pb.is_playing) else {
+            return;
+        };
+        let got = pb.progress_ms.unwrap_or(0);
+        if !self.seek.sending && got.abs_diff(want) <= SeekControl::CLOSE_MS {
+            self.seek.target = None;
+        }
+    }
+
+    /// Hand scrolling in time-synced lyrics lasts a few seconds, then they
+    /// follow the song again.
+    pub fn synced_scroll(&self) -> i32 {
+        if !self.lyrics_follow {
+            return self.text_scroll;
+        }
+        match self.scrolled_at {
+            Some(at) if at.elapsed() < Duration::from_secs(5) => self.text_scroll,
+            _ => 0,
+        }
+    }
+
+    /// Synced lyrics stop or start following the song; stopping holds the
+    /// current line in view.
+    fn toggle_follow(&mut self) {
+        self.lyrics_follow = !self.lyrics_follow;
+        self.text_scroll = 0;
+        self.held_line = None;
+        if self.lyrics_follow {
+            self.info(tr("Lyrics follow the song"));
+        } else {
+            self.held_line = self.current_synced_line();
+            self.info(tr("Lyrics stay put; ↑ ↓ to scroll, f to follow again"));
+        }
+    }
+
+    fn current_synced_line(&self) -> Option<usize> {
+        let t = self.playback.as_ref()?.item.as_ref()?;
+        match self.lyrics.get(&t.uri)? {
+            Some(crate::lyrics::Lyrics::Synced(l)) => {
+                crate::lyrics::current_line(l, self.progress_ms())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn use_lyrics_file(&mut self, file: std::path::PathBuf) {
+        self.lyrics_bindings = crate::lyrics::load_bindings(&file);
+        self.lyrics_file = Some(file);
+    }
+
+    fn open_picker(&mut self) {
+        let Some(t) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
+            return self.error(tr("Play a song first"));
+        };
+        if t.is_episode() {
+            return self.error(tr("Podcasts and audiobooks don't have lyrics to pick"));
+        }
+        let artist = t
+            .artists
+            .first()
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        self.picker = Some(LyricsPicker {
+            bound: self.lyrics_bindings.contains_key(&t.uri),
+            uri: t.uri,
+            secs: t.duration_ms / 1000,
+            query: format!("{} {artist}", t.name).trim().to_string(),
+            searched: String::new(),
+            results: None,
+            state: TableState::default(),
+        });
+        self.search_lyrics();
+    }
+
+    fn search_lyrics(&mut self) {
+        let Some(p) = &mut self.picker else { return };
+        let q = p.query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        p.searched = q.clone();
+        p.results = None;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let found = crate::lyrics::search(&q)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::LyricsFound(q, found));
+        });
+    }
+
+    fn on_picker_key(&mut self, key: KeyEvent) {
+        let Some(p) = &mut self.picker else { return };
+        match key.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Up => {
+                let n = p.rows();
+                sel(&mut p.state, n, -1)
+            }
+            KeyCode::Down => {
+                let n = p.rows();
+                sel(&mut p.state, n, 1)
+            }
+            KeyCode::Backspace => {
+                p.query.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => p.query.clear(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => p.query.push(c),
+            // A changed query searches; otherwise enter picks.
+            KeyCode::Enter if p.query.trim() != p.searched => self.search_lyrics(),
+            KeyCode::Enter => self.pick_lyrics(),
+            _ => {}
+        }
+    }
+
+    fn pick_lyrics(&mut self) {
+        let Some(p) = self.picker.take() else { return };
+        let Some(i) = p.state.selected() else {
+            self.picker = Some(p);
+            return;
+        };
+        let found = p.results.as_deref().unwrap_or_default();
+        match found.get(i) {
+            Some(f) => {
+                self.lyrics_bindings.insert(
+                    p.uri.clone(),
+                    crate::lyrics::Binding {
+                        id: f.id,
+                        track: f.track.clone(),
+                        artist: f.artist.clone(),
+                    },
+                );
+                self.lyrics.insert(p.uri, Some(f.lyrics.clone()));
+                self.info(tr("Saved: this song will always use these lyrics"));
+            }
+            // The row after the results: back to automatic.
+            None => {
+                self.lyrics_bindings.remove(&p.uri);
+                self.lyrics.remove(&p.uri);
+                self.info(tr("Back to finding lyrics automatically"));
+            }
+        }
+        if let Some(file) = &self.lyrics_file
+            && let Err(e) = crate::lyrics::save_bindings(file, &self.lyrics_bindings)
+        {
+            self.error(trf(
+                "Couldn't save your lyrics choice: {}",
+                &[&format!("{e:#}")],
+            ));
+        }
+        self.lyrics_failed = None;
+        self.text_scroll = 0;
+        self.held_line = None;
+        self.show_lyrics = true;
+        self.tab = Tab::Now;
+        self.load_lyrics();
+    }
+
+    /// The words on Now Playing follow the song by themselves.
+    fn showing_synced(&self) -> bool {
+        let uri = self
+            .playback
+            .as_ref()
+            .and_then(|p| p.item.as_ref())
+            .map(|t| &t.uri);
+        matches!(
+            uri.and_then(|u| self.lyrics.get(u)),
+            Some(Some(crate::lyrics::Lyrics::Synced(_)))
+        )
+    }
+
+    /// For a song with no lyrics to show (none found, or no words at all),
+    /// why Now Playing shows the visualizer instead.
+    pub fn no_lyrics(&self) -> Option<&'static str> {
+        use crate::lyrics::Lyrics;
+        let t = self.playback.as_ref()?.item.as_ref()?;
+        if t.is_episode() {
+            return None;
+        }
+        match self.lyrics.get(&t.uri)? {
+            Some(Lyrics::NotFound) => Some("No lyrics for this song, so here's the visualizer"),
+            Some(Lyrics::Instrumental) => Some("♪ Instrumental, so here's the visualizer"),
+            _ => None,
+        }
     }
 
     fn change_volume(&mut self, delta: i16) {
@@ -1596,24 +1911,44 @@ impl App {
                 };
                 if uri(&pb) != uri(&self.playback) {
                     self.text_scroll = 0;
+                    self.held_line = None;
                 }
                 self.playback = pb;
                 self.keep_chosen_volume();
+                self.keep_seek();
                 self.playback_at = Instant::now();
-                self.pending_seek = None;
                 self.playback_loaded = true;
                 self.maybe_autoconnect();
                 self.load_lyrics();
                 self.load_cover();
             }
             Msg::VolumeSent(error) => self.on_volume_sent(error),
-            Msg::Lyrics { uri, lyrics } => {
+            Msg::SeekSent(error) => self.on_seek_sent(error),
+            // Picked or unpicked since this lookup started: it's stale.
+            Msg::Lyrics { uri, bound, .. }
+                if self.lyrics_bindings.get(&uri).map(|b| b.id) != bound => {}
+            Msg::Lyrics { uri, lyrics, .. } => {
                 if lyrics.is_none() {
                     // Failed lookup: forget it so the next track change retries.
                     self.lyrics.remove(&uri);
                     self.lyrics_failed = Some(uri);
                 } else {
                     self.lyrics.insert(uri, lyrics);
+                }
+            }
+            Msg::LyricsFound(q, found) => {
+                if let Some(p) = self.picker.as_mut().filter(|p| p.searched == q) {
+                    match found {
+                        Ok(f) => {
+                            p.results = Some(f);
+                            let n = p.rows();
+                            sel(&mut p.state, n, 0);
+                        }
+                        Err(e) => {
+                            p.results = Some(vec![]);
+                            self.error(trf("Couldn't search for lyrics: {}", &[&e]));
+                        }
+                    }
                 }
             }
             Msg::Me(u) => self.me = Some(u),
@@ -1887,6 +2222,9 @@ impl App {
         if self.volume_input.is_some() {
             return self.on_volume_key(key);
         }
+        if self.picker.is_some() {
+            return self.on_picker_key(key);
+        }
 
         // Tab-specific keys first.
         if self.on_tab_key(key) {
@@ -1928,6 +2266,10 @@ impl App {
                     self.lyrics_failed = None;
                     self.load_lyrics();
                 }
+            }
+            KeyCode::Char('F') => self.open_picker(),
+            KeyCode::Char('f') if self.tab == Tab::Now && self.showing_synced() => {
+                self.toggle_follow()
             }
             KeyCode::Char('T') => self.cycle_theme(),
             KeyCode::Char('S') => self.open_save_form(),
@@ -1988,7 +2330,14 @@ impl App {
         match self.tab {
             // Scroll text that doesn't follow the audio by itself.
             Tab::Now if delta != 0 && self.showing_text() => {
-                self.text_scroll = (self.text_scroll as isize + delta).clamp(0, 5_000) as u16;
+                // Synced lyrics scroll from where the song is, not from an
+                // old offset.
+                if self.showing_synced() && self.lyrics_follow {
+                    self.text_scroll = self.synced_scroll();
+                }
+                let delta = delta.clamp(-5_000, 5_000) as i32;
+                self.text_scroll = (self.text_scroll + delta).clamp(-5_000, 5_000);
+                self.scrolled_at = Some(Instant::now());
                 true
             }
             Tab::Now => false,
@@ -2285,6 +2634,169 @@ mod tests {
                 resume_position_ms: at,
             }),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn picked_lyrics_stick_and_following_can_stop() {
+        use crate::lyrics::{Found, Lyrics};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let dir = std::env::temp_dir().join(format!("irie-lyrics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lyrics.json");
+        app.use_lyrics_file(file.clone());
+        let key = |app: &mut App, code| {
+            app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        app.on_msg(Msg::Playback(Some(PlaybackState {
+            progress_ms: Some(25_000),
+            item: Some(Track {
+                uri: "spotify:track:a".into(),
+                duration_ms: 180_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+        let synced = |words: &str| {
+            Lyrics::Synced(
+                (0..40)
+                    .map(|i| (i * 10_000, format!("{words} {i}")))
+                    .collect(),
+            )
+        };
+        let found = |id, words: &str| Found {
+            id,
+            track: "Song".into(),
+            artist: "Someone".into(),
+            album: String::new(),
+            secs: Some(180.0),
+            lyrics: synced(words),
+        };
+        app.picker = Some(LyricsPicker {
+            uri: "spotify:track:a".into(),
+            secs: 180,
+            query: "song".into(),
+            searched: "song".into(),
+            results: None,
+            state: TableState::default(),
+            bound: false,
+        });
+        app.on_msg(Msg::LyricsFound("old".into(), Ok(vec![found(1, "old")])));
+        assert!(
+            app.picker.as_ref().unwrap().results.is_none(),
+            "ignores old searches"
+        );
+        app.on_msg(Msg::LyricsFound(
+            "song".into(),
+            Ok(vec![found(1, "x"), found(2, "right")]),
+        ));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.picker.is_none());
+        assert_eq!(app.lyrics_bindings["spotify:track:a"].id, 2);
+        assert_eq!(
+            crate::lyrics::load_bindings(&file)["spotify:track:a"].id,
+            2,
+            "kept on disk"
+        );
+        assert_eq!(app.lyrics["spotify:track:a"], Some(synced("right")));
+        // A lookup that started before the pick doesn't undo it.
+        app.on_msg(Msg::Lyrics {
+            uri: "spotify:track:a".into(),
+            bound: None,
+            lyrics: Some(Lyrics::NotFound),
+        });
+        assert_eq!(app.lyrics["spotify:track:a"], Some(synced("right")));
+
+        // Not following: the view holds its line and scrolls without snapping back.
+        assert!(app.show_lyrics && app.tab == Tab::Now);
+        key(&mut app, KeyCode::Char('f'));
+        assert!(!app.lyrics_follow);
+        assert_eq!(app.held_line, Some(2));
+        key(&mut app, KeyCode::Down);
+        app.scrolled_at = Some(Instant::now() - Duration::from_secs(60));
+        assert_eq!(app.synced_scroll(), 1);
+        key(&mut app, KeyCode::Char('f'));
+        assert!(app.lyrics_follow && app.held_line.is_none());
+
+        // Going back to automatic forgets the pick.
+        app.picker = Some(LyricsPicker {
+            uri: "spotify:track:a".into(),
+            secs: 180,
+            query: "song".into(),
+            searched: "song".into(),
+            results: Some(vec![]),
+            state: TableState::default(),
+            bound: true,
+        });
+        let n = app.picker.as_ref().unwrap().rows();
+        sel(&mut app.picker.as_mut().unwrap().state, n, 0);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.lyrics_bindings.is_empty());
+        assert!(crate::lyrics::load_bindings(&file).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn seeking_never_jumps_back_and_lyrics_scroll() {
+        use crate::lyrics::Lyrics;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let at = |uri: &str, ms: u64| {
+            Msg::Playback(Some(PlaybackState {
+                progress_ms: Some(ms),
+                item: Some(Track {
+                    uri: uri.into(),
+                    duration_ms: 300_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        let key = |app: &mut App, code| {
+            app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        app.on_msg(at("a", 60_000));
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Char('.'));
+        }
+        assert_eq!(app.progress_ms(), 90_000);
+        assert!(app.seek.sending && app.seek.again, "one request at a time");
+        app.on_msg(at("a", 60_000));
+        assert_eq!(app.progress_ms(), 90_000, "ignores the stale report");
+        app.on_msg(Msg::SeekSent(None));
+        assert!(app.seek.sending && !app.seek.again, "then the latest");
+        app.on_msg(Msg::SeekSent(None));
+        app.on_msg(at("a", 70_000));
+        assert_eq!(app.progress_ms(), 90_000, "still too far off to be ours");
+        app.on_msg(at("a", 90_400));
+        assert_eq!(app.progress_ms(), 90_400, "a close report takes over");
+        key(&mut app, KeyCode::Char(','));
+        app.on_msg(Msg::SeekSent(None));
+        app.on_msg(at("b", 1_000));
+        assert_eq!(app.progress_ms(), 1_000, "a new track forgets the seek");
+
+        // Synced lyrics scroll both ways, then follow the song again.
+        app.tab = Tab::Now;
+        app.show_lyrics = true;
+        app.lyrics
+            .insert("b".into(), Some(Lyrics::Synced(vec![(0, "x".into())])));
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.synced_scroll(), -2);
+        app.scrolled_at = Some(Instant::now() - Duration::from_secs(6));
+        assert_eq!(app.synced_scroll(), 0);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.synced_scroll(), 1, "starts again from the song");
+
+        assert_eq!(app.no_lyrics(), None);
+        for l in [Lyrics::NotFound, Lyrics::Instrumental] {
+            app.lyrics.insert("b".into(), Some(l));
+            let why = app.no_lyrics().expect("shows the visualizer");
+            assert!(crate::i18n::lookup(crate::i18n::Lang::Ja, why).is_some());
         }
     }
 

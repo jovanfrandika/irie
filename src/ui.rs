@@ -148,9 +148,98 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
         draw_save_form(f, app, form);
     }
 
+    if let Some(p) = &mut app.picker {
+        draw_picker(f, p);
+    }
+
     if app.help {
         draw_help(f);
     }
+}
+
+/// Search LRCLIB and pick the lyrics a song should always use.
+fn draw_picker(f: &mut Frame, p: &mut crate::app::LyricsPicker) {
+    let area = popup(f.area(), 100, 22);
+    f.render_widget(Clear, area);
+    let outer = block(tr("Find lyrics · enter to search or pick · esc"));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let [input, status, list] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .areas(inner);
+    f.render_widget(
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", tr("Search")),
+                Style::new().fg(th().accent).bold(),
+            ),
+            Span::styled(p.query.clone(), Style::new().fg(th().strong)),
+            Span::styled("▏", Style::new().fg(th().accent)),
+        ]),
+        input,
+    );
+    let dim = Style::new().fg(th().dim);
+    let say = match &p.results {
+        None => tr("Searching…").to_string(),
+        Some(r) if r.is_empty() => {
+            tr("Nothing found. Try fewer words, or just the title.").to_string()
+        }
+        Some(r) => trf(
+            "{} results · the song is {} long",
+            &[&r.len(), &fmt_ms(p.secs * 1000)],
+        ),
+    };
+    f.render_widget(Line::from(Span::styled(format!(" {say}"), dim)), status);
+    use crate::lyrics::Lyrics;
+    let mut rows: Vec<Row> = p
+        .results
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            let (kind, color) = match r.lyrics {
+                Lyrics::Synced(_) => (tr("synced"), th().accent),
+                Lyrics::Plain(_) => (tr("plain"), th().gold),
+                Lyrics::Instrumental => (tr("instrumental"), th().dim),
+                _ => (tr("empty"), th().dim),
+            };
+            // Close to the song's length usually means the same recording.
+            let len = r.secs.map(|s| s.round() as u64);
+            let close = len.is_some_and(|s| s.abs_diff(p.secs) <= 3);
+            Row::new(vec![
+                Cell::from(kind).style(Style::new().fg(color)),
+                Cell::from(r.track.clone()).style(Style::new().fg(th().fg)),
+                Cell::from(r.artist.clone()).style(Style::new().fg(th().muted)),
+                Cell::from(r.album.clone()).style(dim),
+                Cell::from(len.map(|s| fmt_ms(s * 1000)).unwrap_or_default()).style(if close {
+                    Style::new().fg(th().accent)
+                } else {
+                    dim
+                }),
+            ])
+        })
+        .collect();
+    if p.bound {
+        rows.push(Row::new(vec![
+            Cell::from(""),
+            Cell::from(tr("Use automatic lookup")).style(Style::new().fg(th().gold)),
+        ]));
+    }
+    let t = Table::new(
+        rows,
+        [
+            Constraint::Length(13),
+            Constraint::Percentage(36),
+            Constraint::Percentage(26),
+            Constraint::Percentage(26),
+            Constraint::Length(6),
+        ],
+    )
+    .row_highlight_style(highlight());
+    f.render_stateful_widget(t, list, &mut p.state);
 }
 
 /// Save a stretch of listening as a playlist, with a live count.
@@ -309,7 +398,7 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
         tr("audiobook")
     } else if text && app.playing_episode() {
         tr("podcast")
-    } else if text {
+    } else if text && app.no_lyrics().is_none() {
         tr("lyrics")
     } else {
         tr(app.viz_mode.label())
@@ -361,10 +450,21 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     };
     f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), info);
 
-    if text {
-        draw_lyrics(f, app, viz);
-        return;
-    }
+    let viz = match app.no_lyrics().filter(|_| text) {
+        // Nothing to read: say so, and show the visualizer below.
+        Some(why) => {
+            let [note, rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(viz);
+            f.render_widget(
+                Line::from(Span::styled(tr(why), Style::new().fg(th().dim)))
+                    .alignment(Alignment::Center),
+                note,
+            );
+            rest
+        }
+        None if text => return draw_lyrics(f, app, viz),
+        None => viz,
+    };
     if app.viz_mode == Mode::Cats {
         return draw_cats(f, app, viz);
     }
@@ -575,17 +675,21 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
     let source = match lyrics {
         Lyrics::Synced(lines) => {
             let cur = current_line(lines, app.progress_ms());
-            // Only the lines around the current one can be on screen.
-            let first = cur.unwrap_or(0).saturating_sub(h);
             let mut out: Vec<Line> = Vec::new();
+            // Not following: the line held when following stopped stays put.
+            let anchor = if app.lyrics_follow {
+                cur
+            } else {
+                app.held_line.or(cur)
+            };
             let mut cur_row = 0;
-            for (i, (_, text)) in lines.iter().enumerate().skip(first).take(h * 2 + 1) {
+            for (i, (_, text)) in lines.iter().enumerate() {
                 let style = match cur {
                     Some(c) if i == c => Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
                     Some(c) if i < c => Style::new().fg(th().dim),
                     _ => Style::new().fg(th().fg),
                 };
-                if cur == Some(i) {
+                if anchor == Some(i) {
                     cur_row = out.len();
                 }
                 let text = if text.is_empty() { "♪" } else { text };
@@ -595,13 +699,19 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                         .map(|l| Line::from(Span::styled(l, style))),
                 );
             }
-            // Keep the current line a third of the way down.
-            let top = cur_row.saturating_sub(h / 3) as u16;
+            // Keep the current line a third of the way down, unless the
+            // user is scrolling.
+            let last = out.len().saturating_sub(1) as i32;
+            let top = (cur_row as i32 - (h / 3) as i32 + app.synced_scroll()).clamp(0, last) as u16;
             f.render_widget(
                 Paragraph::new(out).alignment(align).scroll((top, 0)),
                 column,
             );
-            if episode {
+            if !app.lyrics_follow {
+                tr("not following the song · f to follow")
+            } else if app.synced_scroll() != 0 {
+                tr("back to the song in a few seconds")
+            } else if episode {
                 tr("transcript: from the podcast")
             } else {
                 tr("lyrics: lrclib.net")
@@ -617,7 +727,7 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
             let dur = track.duration_ms.max(1);
             let total = out.len().saturating_sub(h) as u64;
             let follow = app.progress_ms().min(dur) * total / dur;
-            let top = (follow + app.text_scroll as u64).min(total) as u16;
+            let top = (follow as i64 + app.text_scroll as i64).clamp(0, total as i64) as u16;
             f.render_widget(
                 Paragraph::new(out).alignment(align).scroll((top, 0)),
                 column,
@@ -641,7 +751,7 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
                 Line::from(""),
             ];
             out.extend(plain(lines));
-            let top = app.text_scroll.min(out.len().saturating_sub(h) as u16);
+            let top = app.text_scroll.clamp(0, out.len().saturating_sub(h) as i32) as u16;
             f.render_widget(
                 Paragraph::new(out).alignment(align).scroll((top, 0)),
                 column,
@@ -1643,6 +1753,21 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let hints: &[(&str, &str)] = match app.tab {
+        Tab::Now if app.showing_text() && !app.playing_episode() => &[
+            ("↑/↓", "scroll"),
+            (
+                "f",
+                if app.lyrics_follow {
+                    "stop following"
+                } else {
+                    "follow"
+                },
+            ),
+            ("F", "find lyrics"),
+            ("L", "visualizer"),
+            ("space", "play/pause"),
+            ("←/→", "seek"),
+        ],
         Tab::Now => &[
             ("space", "play/pause"),
             ("n/p", "next/prev"),
@@ -1660,6 +1785,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 },
             ),
             ("d", "devices"),
+            ("F", "find lyrics"),
         ],
         _ if app.page().is_some_and(|p| p.kind == PageKind::Mix) => &[
             ("enter", "play/open"),
@@ -1734,6 +1860,8 @@ fn draw_help(f: &mut Frame) {
         ("d", "pick a playback device"),
         ("v", "cycle visualizer style"),
         ("L", "show lyrics / transcript"),
+        ("F", "find and pick the right lyrics"),
+        ("f", "lyrics follow the song, or stay put"),
         ("T", "cycle color theme"),
         ("S", "save played songs as a playlist"),
         ("/", "search"),
