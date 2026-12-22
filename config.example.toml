@@ -12,4 +12,5 @@ language = "auto"        # auto (your system's), en, ja (日本語), zh-Hant (�
 touch_bar = true         # controls + visualizer on the MacBook Touch Bar
 history = true           # remember played songs in history.jsonl, on this computer only (S saves them as a playlist)
 oauth_port = 8989        # local port irie listens on for the login
+# volume = 80            # irie's own player starts here; saved when you change it
 # player_url = "https://irie.frandika.com/player"

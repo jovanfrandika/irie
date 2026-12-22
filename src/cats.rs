@@ -152,13 +152,28 @@ pub struct Cats<'a> {
     pub clock: u64,
     pub colors: &'a [Color],
     pub bg: Color,
+    /// Seconds, for smooth movement in 3D.
+    pub t: f32,
+    /// 1 on a beat, falling back to 0.
+    pub pulse: f32,
+    pub beats: u64,
+    /// Colors of the eyes, nose, and props (headphones, book, disco ball).
+    pub eye: Color,
+    pub nose: Color,
+    pub prop: Color,
 }
+
+/// Smaller than this, the cats are drawn flat.
+const MIN_3D: (u16, u16) = (24, 12);
 
 impl Widget for Cats<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         buf.set_style(area, ratatui::style::Style::new().bg(self.bg));
         if area.width < 8 || area.height == 0 {
             return;
+        }
+        if area.width >= MIN_3D.0 && area.height >= MIN_3D.1 {
+            return self.render_3d(area, buf);
         }
         let count = (area.width / CAT_W).clamp(1, 5);
         let left = area.x + area.width.saturating_sub(count * CAT_W) / 2;
@@ -203,6 +218,40 @@ impl Widget for Cats<'_> {
     }
 }
 
+impl Cats<'_> {
+    fn render_3d(self, area: Rect, buf: &mut Buffer) {
+        let look = crate::cats3d::Look {
+            colors: self.colors,
+            bg: self.bg,
+            eye: self.eye,
+            nose: self.nose,
+            prop: self.prop,
+        };
+        let heads =
+            crate::cats3d::render(area, buf, self.mood, self.t, self.pulse, self.beats, &look);
+        if self.mood != Mood::Sleep {
+            return;
+        }
+        // z's drift up from each sleeper, one after another.
+        for (i, (x, y)) in heads.into_iter().enumerate() {
+            let t = (self.clock + i as u64 * 2) % 4;
+            for k in 0..t.min(3) {
+                let (zx, zy) = (x + 2 + k as u16 * 2, y.saturating_sub(1 + k as u16 * 2));
+                if zx < area.right() && zy >= area.y {
+                    let z = if k == 2 { "Z" } else { "z" };
+                    let color = self.colors[i % self.colors.len().max(1)];
+                    buf.set_string(
+                        zx,
+                        zy,
+                        z,
+                        ratatui::style::Style::new().fg(color).bg(self.bg),
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +289,12 @@ mod tests {
                         clock: step,
                         colors: &[Color::Red, Color::Green],
                         bg: Color::Black,
+                        t: step as f32 * 0.4,
+                        pulse: (step % 2) as f32,
+                        beats: step,
+                        eye: Color::White,
+                        nose: Color::Red,
+                        prop: Color::Gray,
                     }
                     .render(area, &mut buf);
                 }
@@ -259,24 +314,98 @@ mod tests {
             Mood::Read,
             Mood::Sleep,
         ] {
-            for step in 0..4 {
-                let area = Rect::new(0, 0, 50, 7);
+            let (w, h) = std::env::var("IRIE_CATS")
+                .ok()
+                .and_then(|v| {
+                    v.split_once('x')
+                        .map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))
+                })
+                .unwrap_or((60u16, 22u16));
+            for step in [0u64, 3] {
+                let area = Rect::new(0, 0, w, h);
                 let mut buf = Buffer::empty(area);
                 Cats {
                     mood,
                     step,
-                    jump: step == 2,
+                    jump: false,
                     clock: step,
                     colors: &[Color::Reset],
                     bg: Color::Reset,
+                    t: step as f32 * 0.7,
+                    pulse: if step == 0 { 1.0 } else { 0.2 },
+                    beats: step,
+                    eye: Color::Reset,
+                    nose: Color::Reset,
+                    prop: Color::Reset,
                 }
                 .render(area, &mut buf);
                 println!("{} {step}", mood.label());
-                for y in 0..7 {
-                    let row: String = (0..50).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                for y in 0..h {
+                    let row: String = (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect();
                     println!("|{row}|");
                 }
             }
         }
+    }
+
+    /// `IRIE_CATS_HTML=<dir> cargo test --release cats_html -- --ignored`
+    /// writes each mood in color, as the dark theme draws it.
+    #[test]
+    #[ignore]
+    fn cats_html() {
+        let Some(dir) = std::env::var_os("IRIE_CATS_HTML") else {
+            return;
+        };
+        crate::theme::set(crate::theme::ThemeName::Dark);
+        let th = crate::theme::th();
+        let css = |c: Color| match c {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => "#16171a".into(),
+        };
+        let mut html = format!("<body style='background:{};margin:0'>", css(th.bg));
+        let (w, h) = (110u16, 34u16);
+        for mood in [
+            Mood::Party,
+            Mood::Groove,
+            Mood::Sway,
+            Mood::Listen,
+            Mood::Read,
+            Mood::Sleep,
+        ] {
+            for (n, t) in [0.0f32, 1.3].into_iter().enumerate() {
+                let area = Rect::new(0, 0, w, h);
+                let mut buf = Buffer::empty(area);
+                Cats {
+                    mood,
+                    step: n as u64,
+                    jump: false,
+                    clock: n as u64 + 1,
+                    colors: &[th.accent, th.gold, th.red, th.blue],
+                    bg: th.bg,
+                    t,
+                    pulse: if n == 0 { 1.0 } else { 0.1 },
+                    beats: n as u64,
+                    eye: Color::Rgb(12, 12, 14),
+                    nose: th.red,
+                    prop: th.muted,
+                }
+                .render(area, &mut buf);
+                html.push_str("<pre style='display:inline-block;font:11px/13px Menlo;margin:4px;border:1px solid #333'>");
+                for y in 0..h {
+                    for x in 0..w {
+                        let c = &buf[(x, y)];
+                        let sym = c
+                            .symbol()
+                            .replace('&', "&amp;")
+                            .replace('<', "&lt;")
+                            .replace('>', "&gt;");
+                        html.push_str(&format!("<span style='color:{}'>{}</span>", css(c.fg), sym));
+                    }
+                    html.push('\n');
+                }
+                html.push_str("</pre>");
+            }
+        }
+        std::fs::write(std::path::Path::new(&dir).join("cats.html"), html).unwrap();
     }
 }

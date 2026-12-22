@@ -299,6 +299,13 @@ pub struct App {
     /// Digits typed so far for an exact volume (`V`).
     pub volume_input: Option<String>,
     volume: VolumeControl,
+    /// The last frame of 3D cats, and when it was drawn.
+    pub cats_cache: std::cell::RefCell<Option<(u64, ratatui::buffer::Buffer)>>,
+    /// Where to save the volume of irie's own player, and what to start it at.
+    pub config_file: Option<std::path::PathBuf>,
+    pub start_volume: Option<u8>,
+    /// A volume for irie's own player, to save once it's been sent.
+    volume_to_save: Option<u8>,
     /// Where plays are recorded; `None` when history is off.
     pub history_file: Option<std::path::PathBuf>,
     last_history: Option<Instant>,
@@ -539,6 +546,10 @@ impl App {
             save_form: None,
             volume_input: None,
             volume: VolumeControl::default(),
+            cats_cache: Default::default(),
+            config_file: None,
+            start_volume: None,
+            volume_to_save: None,
             history_file: None,
             last_history: None,
             status: None,
@@ -1317,6 +1328,9 @@ impl App {
         }
         d.volume_percent = Some(v as u32);
         self.volume.device = d.id.clone();
+        if d.id.is_some() && d.id == self.device_id {
+            self.volume_to_save = Some(v);
+        }
         if self.volume.choose(v) {
             self.send_volume();
         }
@@ -1346,7 +1360,14 @@ impl App {
             return self.refresh_playback();
         }
         if self.volume.finish() {
-            self.send_volume();
+            return self.send_volume();
+        }
+        // Settled: remember it for next time.
+        if let (Some(v), Some(path)) = (self.volume_to_save.take(), self.config_file.clone()) {
+            self.start_volume = Some(v);
+            if let Err(e) = crate::config::Config::save_volume(&path, v) {
+                self.error(format!("couldn't save the volume: {e:#}"));
+            }
         }
     }
 
@@ -1859,6 +1880,11 @@ impl App {
         true
     }
 
+    /// Seconds since irie started, for animations.
+    pub fn clock_secs(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
     /// What the cats visualizer's cats should do, and what drives their
     /// steps: beats when there's audio to follow, otherwise time.
     pub fn cat_mood(&self) -> (crate::cats::Mood, u64) {
@@ -2063,6 +2089,13 @@ impl App {
             Msg::Speaker(ev) => match ev {
                 SpeakerEvent::Ready(id) => {
                     self.device_id = Some(id);
+                    // Start where it was left.
+                    if let (Some(v), Some(sp)) = (self.start_volume, self.speaker.clone()) {
+                        tokio::spawn(async move {
+                            sp.command("volume", serde_json::json!(v as f64 / 100.0))
+                                .await;
+                        });
+                    }
                     self.engine_error = None;
                     self.info(trf("{} is ready to play", &[&self.device_name]));
                     self.maybe_autoconnect();

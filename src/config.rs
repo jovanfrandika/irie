@@ -34,6 +34,9 @@ pub struct Config {
     /// Language of irie's own words: "auto" (the system's), "en", "ja",
     /// "zh-Hant" or "zh-Hans".
     pub language: String,
+    /// Volume irie's own player starts at, 0 to 100. irie keeps it up to
+    /// date: changing the volume of irie's player saves it here.
+    pub volume: Option<u8>,
 }
 
 impl Default for Config {
@@ -49,8 +52,32 @@ impl Default for Config {
             history: true,
             touch_bar: true,
             language: "auto".into(),
+            volume: None,
         }
     }
+}
+
+/// `raw` with its top-level `volume` set to `volume`: the line replaced if
+/// there is one, otherwise added before the first table.
+fn with_volume(raw: &str, volume: u8) -> String {
+    let line = format!("volume = {volume}         # irie's own player; saved when you change it");
+    let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+    let tables = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .unwrap_or(lines.len());
+    let is_volume = |l: &str| {
+        l.trim_start()
+            .strip_prefix("volume")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    match lines[..tables].iter().position(|l| is_volume(l)) {
+        Some(i) => lines[i] = line,
+        None => lines.insert(tables, line),
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 pub struct Paths {
@@ -105,10 +132,54 @@ impl Config {
         toml::from_str(&raw).with_context(|| format!("invalid config at {}", path.display()))
     }
 
+    /// Save `volume` into the config file at `path`, changing only that line
+    /// so comments and everything else stay as they are.
+    pub fn save_volume(path: &std::path::Path, volume: u8) -> Result<()> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let text = with_volume(&raw, volume);
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, text)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
     pub fn redirect_uri(&self) -> String {
         match &self.redirect_uri {
             Some(uri) => uri.clone(),
             None => format!("http://127.0.0.1:{}/login", self.oauth_port),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_volume;
+
+    #[test]
+    fn saves_volume_keeping_the_rest() {
+        let raw = "# mine\nclient_id = \"x\"   # keep\nvolume = 80\n";
+        assert_eq!(
+            with_volume(raw, 35),
+            "# mine\nclient_id = \"x\"   # keep\nvolume = 35         # irie's own player; saved when you change it\n"
+        );
+        let out = with_volume("client_id = \"x\"\n", 7);
+        assert!(out.starts_with("client_id = \"x\"\nvolume = 7 "));
+        // Before any table, so it stays a top-level key.
+        let out = with_volume("a = 1\n[extra]\nvolume_x = 2\n", 50);
+        assert!(out.starts_with("a = 1\nvolume = 50 "));
+        assert!(out.ends_with("[extra]\nvolume_x = 2\n"));
+        assert!(
+            toml::from_str::<super::Config>(&with_volume("client_id = \"x\"", 12))
+                .unwrap()
+                .volume
+                == Some(12)
+        );
     }
 }

@@ -4,6 +4,7 @@ mod auth;
 #[cfg(target_os = "macos")]
 mod capture;
 mod cats;
+mod cats3d;
 mod config;
 mod explore;
 mod history;
@@ -185,11 +186,11 @@ async fn run() -> Result<()> {
         Some(Cmd::History { action, range }) => {
             history_cmd(action, range, &cfg, &paths, &api).await
         }
-        Some(cmd) => command(cmd, &api).await,
+        Some(cmd) => command(cmd, &api, &cfg, &paths).await,
     }
 }
 
-async fn command(cmd: Cmd, api: &Api) -> Result<()> {
+async fn command(cmd: Cmd, api: &Api, cfg: &Config, paths: &config::Paths) -> Result<()> {
     let print_track = |t: &api::Track| println!("{} — {}", t.name, t.artist_line());
     match cmd {
         Cmd::Status => match api.playback().await? {
@@ -239,8 +240,10 @@ async fn command(cmd: Cmd, api: &Api) -> Result<()> {
         Cmd::Pause => api.pause().await.map_err(no_device_hint)?,
         Cmd::Volume { level } => {
             let device = api.playback().await?.and_then(|p| p.device);
+            let device = device.ok_or_else(|| {
+                anyhow::anyhow!("nothing is playing; start irie or Spotify first")
+            })?;
             let now = device
-                .ok_or_else(|| anyhow::anyhow!("nothing is playing; start irie or Spotify first"))?
                 .volume_percent
                 .ok_or_else(|| anyhow::anyhow!("this device doesn't let apps change its volume"))?;
             match level {
@@ -249,6 +252,10 @@ async fn command(cmd: Cmd, api: &Api) -> Result<()> {
                     let v = parse_volume(&l, now)?;
                     api.volume(v).await.map_err(no_device_hint)?;
                     println!("{v}%");
+                    // irie's own player starts here next time.
+                    if device.name == cfg.device_name {
+                        Config::save_volume(&paths.config_file(), v)?;
+                    }
                 }
             }
         }
@@ -422,6 +429,8 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     }
     app.history_file = cfg.history.then(|| paths.history_file());
     app.explore_file = Some(paths.explore_file());
+    app.config_file = Some(paths.config_file());
+    app.start_volume = cfg.volume.map(|v| v.min(100));
     app.use_lyrics_file(paths.lyrics_file());
     app.startup();
 

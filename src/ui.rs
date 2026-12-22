@@ -603,7 +603,25 @@ fn draw_cats(f: &mut Frame, app: &App, area: Rect) {
     } else {
         vec![th().accent, th().gold, th().red, th().blue]
     };
-    f.render_widget(
+    // Drawn 15 times a second, not every frame: the 3D cats cost more than
+    // the other visualizers, and that's still smooth enough for them.
+    // Sleepers hardly move: fewer still.
+    let rate = if mood == crate::cats::Mood::Sleep {
+        6.0
+    } else {
+        15.0
+    };
+    let tick = (app.clock_secs() * rate) as u64;
+    let mut cache = app.cats_cache.borrow_mut();
+    if let Some((at, buf)) = cache.as_ref()
+        && *at == tick
+        && buf.area == stage
+    {
+        f.buffer_mut().merge(buf);
+        return;
+    }
+    let mut buf = Buffer::empty(stage);
+    ratatui::widgets::Widget::render(
         crate::cats::Cats {
             mood,
             step,
@@ -611,9 +629,22 @@ fn draw_cats(f: &mut Frame, app: &App, area: Rect) {
             clock: step,
             colors: &colors,
             bg: th().bg,
+            t: app.clock_secs(),
+            pulse: app.analyzer.pulse,
+            beats: app.analyzer.beats,
+            // Dark eyes read on any fur.
+            eye: match th().bg {
+                Color::Rgb(r, g, b) if (r as u16 + g as u16 + b as u16) > 380 => th().strong,
+                _ => Color::Rgb(12, 12, 14),
+            },
+            nose: th().red,
+            prop: th().muted,
         },
         stage,
+        &mut buf,
     );
+    f.buffer_mut().merge(&buf);
+    *cache = Some((tick, buf));
 }
 
 fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
