@@ -31,8 +31,9 @@ terminal.
 - **Visualize**: a real FFT of the audio that's playing, in three styles
   (spectrum bars, mirrored bars, oscilloscope). On macOS 14.2+ irie listens to
   its own player's output, after asking once for permission. Or press `v`
-  until you get **cats**, who dance to songs, sway to quiet music, listen to
-  podcasts, read along with audiobooks and sleep when nothing plays.
+  until you get **cats**, in 3D, who dance to songs on a lit-up dance floor,
+  sway to quiet music, listen to podcasts, read along with audiobooks and
+  sleep under the stars when nothing plays.
 - **Lyrics**: press `L` for time-synced lyrics that follow the song, from
   [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
   track's title, artist, album and length are sent to look them up. Wrong or
@@ -180,7 +181,8 @@ irie status                    # ▶ Song — Artist  [1:02 / 3:45]
 irie play                      # resume
 irie play redemption song      # search and play the top match
 irie pause | next | prev
-irie volume 37                 # or +5, -3; no number shows it
+irie volume 37                 # or +5, -3; no number shows it; irie's own
+                               # player remembers it for next time
 irie queue                     # show the queue
 irie queue add is this love    # search and queue the top match
 irie me                        # profile + top artists/tracks
