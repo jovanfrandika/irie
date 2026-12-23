@@ -22,6 +22,16 @@ impl Lang {
     pub const ALL: [Lang; 4] = [Lang::En, Lang::Ja, Lang::ZhHant, Lang::ZhHans];
 
     /// From a config value or a locale such as `ja_JP.UTF-8` or `zh-Hant-TW`.
+    /// The code `parse` reads back.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Ja => "ja",
+            Lang::ZhHant => "zh-Hant",
+            Lang::ZhHans => "zh-Hans",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim().to_lowercase().replace('_', "-");
         let s = s.split('.').next().unwrap_or_default();
@@ -831,6 +841,11 @@ static STRINGS: &[(&str, [&str; 3])] = &[
     ),
     ("muted", ["ミュート", "靜音", "静音"]),
     ("Volume", ["音量", "音量", "音量"]),
+    // The menu bar.
+    ("Play", ["再生", "播放", "播放"]),
+    ("Pause", ["一時停止", "暫停", "暂停"]),
+    ("Next", ["次へ", "下一首", "下一首"]),
+    ("Previous", ["前へ", "上一首", "上一首"]),
     ("Not playing", ["停止中", "未播放", "未播放"]),
     ("shuffle", ["シャッフル", "隨機", "随机"]),
     ("from {}", ["{} から", "來自{}", "来自{}"]),

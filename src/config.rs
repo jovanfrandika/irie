@@ -29,6 +29,11 @@ pub struct Config {
     pub history: bool,
     /// Show playback controls and a visualizer on the MacBook Touch Bar (macOS).
     pub touch_bar: bool,
+    /// Show irie in the menu bar: what's playing, controls and volume (macOS).
+    pub menu_bar: bool,
+    /// Show irie in the system's Now Playing and answer the media keys,
+    /// AirPods and headphone buttons (macOS).
+    pub now_playing: bool,
     /// Color theme: see `ThemeName` ("dark", "ocean", "auto", ...).
     pub theme: crate::theme::ThemeName,
     /// Language of irie's own words: "auto" (the system's), "en", "ja",
@@ -51,6 +56,8 @@ impl Default for Config {
             theme: crate::theme::ThemeName::Dark,
             history: true,
             touch_bar: true,
+            menu_bar: true,
+            now_playing: true,
             language: "auto".into(),
             volume: None,
         }

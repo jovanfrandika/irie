@@ -27,7 +27,9 @@ pub enum SpeakerEvent {
     Changed,
     Error(String),
     /// A Touch Bar button was tapped (prev, toggle, stop, next, repeat, theme, visual).
-    TouchBar(String),
+    /// A button on the Touch Bar, in the menu bar or the media keys:
+    /// the action, and a value for some (volume, seek position).
+    Control(String, Option<f64>),
     /// `None` when capture works, otherwise why the visualizer can't run.
     Capture(Option<String>),
     Exited,
@@ -37,7 +39,7 @@ impl WebSpeaker {
     pub async fn spawn(
         url: &str,
         name: &str,
-        touch_bar: bool,
+        extras: crate::webhost::Extras,
         auth: Arc<Auth>,
         tx: UnboundedSender<Msg>,
     ) -> Result<Arc<Self>> {
@@ -45,8 +47,14 @@ impl WebSpeaker {
         let mut full = url::Url::parse(url).context("invalid player_url")?;
         full.query_pairs_mut().append_pair("name", name);
         let mut args = vec!["player-host", full.as_str()];
-        if !touch_bar {
+        if !extras.touch_bar {
             args.push("--no-touch-bar");
+        }
+        if !extras.menu_bar {
+            args.push("--no-menu-bar");
+        }
+        if !extras.now_playing {
+            args.push("--no-now-playing");
         }
         let mut proc = HostProc::spawn(&exe, &args).context("could not start the web player")?;
         let stdout = proc.stdout.take().context("no stdout")?;
@@ -135,7 +143,10 @@ impl WebSpeaker {
                         last_state = key;
                         SpeakerEvent::Changed
                     }
-                    "touchbar" => SpeakerEvent::TouchBar(s("action")),
+                    "touchbar" | "control" => SpeakerEvent::Control(
+                        s("action"),
+                        v.get("value").and_then(|x| x.as_f64()),
+                    ),
                     "diag" => {
                         log::info!("player diag: {line}");
                         continue;

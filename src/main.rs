@@ -11,6 +11,8 @@ mod history;
 mod hostproc;
 mod i18n;
 mod lyrics;
+#[cfg(target_os = "macos")]
+mod macmedia;
 mod oauth;
 mod tap;
 mod theme;
@@ -123,7 +125,11 @@ fn main() {
             args.get(2)
                 .map(String::as_str)
                 .unwrap_or("https://irie.frandika.com/player"),
-            !args.iter().any(|a| a == "--no-touch-bar"),
+            webhost::Extras {
+                touch_bar: !args.iter().any(|a| a == "--no-touch-bar"),
+                menu_bar: !args.iter().any(|a| a == "--no-menu-bar"),
+                now_playing: !args.iter().any(|a| a == "--no-now-playing"),
+            },
         );
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -392,6 +398,15 @@ fn no_device_hint(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn webhost_extras(cfg: &Config) -> webhost::Extras {
+    webhost::Extras {
+        touch_bar: cfg.touch_bar,
+        menu_bar: cfg.menu_bar,
+        now_playing: cfg.now_playing,
+    }
+}
+
 async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
 
@@ -400,7 +415,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     match webplayer::WebSpeaker::spawn(
         &cfg.player_url,
         &cfg.device_name,
-        cfg.touch_bar,
+        webhost_extras(&cfg),
         api.auth().clone(),
         tx.clone(),
     )

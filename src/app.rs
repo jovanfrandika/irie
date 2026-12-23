@@ -328,6 +328,9 @@ pub struct App {
     cover_url: Option<String>,
     /// Last state sent to the Touch Bar.
     touch_bar_state: Option<String>,
+    /// When the position was last sent along, and what it was: to send it
+    /// again only when it drifts (a seek), not every second.
+    controls_progress: Option<(Instant, u64, bool)>,
     /// Show lyrics instead of the visualizer on Now Playing.
     pub show_lyrics: bool,
     /// Show the transcript instead of the visualizer during podcasts.
@@ -566,6 +569,7 @@ impl App {
             capture_problem: None,
             cover_url: None,
             touch_bar_state: None,
+            controls_progress: None,
             show_lyrics: false,
             show_transcript: true,
             text_scroll: 0,
@@ -2115,8 +2119,25 @@ impl App {
                 }
                 SpeakerEvent::Error(e) => self.error(e),
                 SpeakerEvent::Capture(problem) => self.capture_problem = problem,
-                SpeakerEvent::TouchBar(action) => match action.as_str() {
+                SpeakerEvent::Control(action, value) => match action.as_str() {
                     "toggle" => self.toggle_play(),
+                    "play" | "pause" => {
+                        let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
+                        if playing != (action == "play") {
+                            self.toggle_play();
+                        }
+                    }
+                    "seek" => {
+                        if let Some(ms) = value {
+                            let delta = ms as i64 - self.progress_ms() as i64;
+                            self.seek_by(delta);
+                        }
+                    }
+                    "volume" => {
+                        if let Some(v) = value {
+                            self.set_volume(v.clamp(0.0, 100.0) as u8);
+                        }
+                    }
                     "prev" => self.skip(false),
                     "next" => self.skip(true),
                     "stop" => self.stop(),
@@ -2180,24 +2201,52 @@ impl App {
         self.seek_by(-back);
     }
 
-    /// Keep the Touch Bar showing what the terminal shows.
+    /// Keep the Touch Bar, the menu bar and Now Playing showing what the
+    /// terminal shows.
     fn sync_touch_bar(&mut self) {
         let Some(sp) = self.speaker.clone() else {
             return;
         };
         let pb = self.playback.as_ref();
-        let state = serde_json::json!({
-            "playing": pb.is_some_and(|p| p.is_playing),
+        let track = pb.and_then(|p| p.item.as_ref());
+        let device = pb.and_then(|p| p.device.as_ref());
+        let playing = pb.is_some_and(|p| p.is_playing);
+        let mut state = serde_json::json!({
+            "playing": playing,
             "repeat": pb.map(|p| p.repeat_state.as_str()).unwrap_or("off"),
             "theme": crate::theme::th().name.label(),
             "visual": self.viz_mode.label(),
             "palette": crate::theme::auto_palette(),
+            "lang": crate::i18n::lang().code(),
+            "title": track.map(|t| t.name.as_str()).unwrap_or_default(),
+            "artist": track.map(|t| t.artist_line()).unwrap_or_default(),
+            "album": track.and_then(|t| t.album.as_ref()).map(|a| a.name.as_str()).unwrap_or_default(),
+            "cover": track.and_then(Track::cover_url).unwrap_or_default(),
+            "duration_ms": track.map(|t| t.duration_ms).unwrap_or(0),
+            "device": device.map(|d| d.name.as_str()).unwrap_or_default(),
+            "volume": device.and_then(|d| d.volume_percent),
         });
+        // The position moves all the time; Now Playing works it out from
+        // the last one, so only send it again when it jumps.
+        let progress = self.progress_ms();
+        let drifted = match self.controls_progress {
+            Some((at, p, was_playing)) => {
+                let expected = p + if was_playing {
+                    at.elapsed().as_millis() as u64
+                } else {
+                    0
+                };
+                expected.abs_diff(progress) > 2500
+            }
+            None => true,
+        };
         let key = state.to_string();
-        if self.touch_bar_state.as_deref() == Some(key.as_str()) {
+        if !drifted && self.touch_bar_state.as_deref() == Some(key.as_str()) {
             return;
         }
         self.touch_bar_state = Some(key);
+        self.controls_progress = Some((Instant::now(), progress, playing));
+        state["progress_ms"] = progress.into();
         tokio::spawn(async move { sp.touch_bar_state(state).await });
     }
 

@@ -54,6 +54,12 @@ terminal.
   visualizer style, and a visualizer strip that moves with the music in the
   current theme's colors. It shows over whatever app is in front; the ♪ button
   in the Control Strip brings it back. Turn it off with `touch_bar = false`.
+- **Menu bar and media keys** (macOS): a note in the menu bar, with the song's
+  title while it plays; click it for what's playing, play/pause, next,
+  previous and the volume. irie also shows up in Control Center's Now Playing
+  and on the lock screen, with the cover, and answers the media keys, AirPods
+  and headphone buttons. Turn them off with `menu_bar = false` and
+  `now_playing = false`.
 - **Explore**: a weekly mix of songs you haven't played lately by artists you
   play, new releases from those artists, and popular new releases. irie makes
   these lists itself: Spotify doesn't share Discover Weekly or Release Radar

@@ -20,6 +20,9 @@ enum Ev {
     /// irie's state to show on the Touch Bar.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     TouchBar(serde_json::Value),
+    /// A cover for Now Playing: its URL and bytes.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Art(String, Vec<u8>),
     Quit,
 }
 
@@ -43,18 +46,24 @@ fn js_for(line: &str) -> Option<String> {
     ))
 }
 
-pub fn run(url: &str, touch_bar: bool) -> ! {
-    #[cfg(not(target_os = "macos"))]
-    let _ = touch_bar;
+/// What else the helper shows on macOS, besides playing.
+#[derive(Clone, Copy)]
+pub struct Extras {
+    pub touch_bar: bool,
+    pub menu_bar: bool,
+    pub now_playing: bool,
+}
+
+pub fn run(url: &str, extras: Extras) -> ! {
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     #[cfg(target_os = "macos")]
     {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         // No Dock icon or menu bar, and never steal focus from the terminal.
-        // The Touch Bar needs a (background) "accessory" app; otherwise
-        // stay fully invisible.
-        event_loop.set_activation_policy(if touch_bar {
+        // The Touch Bar and the menu bar item need a (background)
+        // "accessory" app; otherwise stay fully invisible.
+        event_loop.set_activation_policy(if extras.touch_bar || extras.menu_bar {
             ActivationPolicy::Accessory
         } else {
             ActivationPolicy::Prohibited
@@ -78,12 +87,25 @@ pub fn run(url: &str, touch_bar: bool) -> ! {
         .with_background_throttling(wry::BackgroundThrottlingPolicy::Disabled)
         .with_devtools(false)
         .with_ipc_handler(|req| {
+            if let Some(path) = std::env::var_os("IRIE_MEDIA_DEBUG")
+                && (req.body().contains(r#""type":"control""#)
+                    || req.body().contains("media_session"))
+                && let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+            {
+                let _ = writeln!(f, "pressed (page): {}", req.body());
+            }
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "{}", req.body().replace('\n', " "));
             let _ = out.flush();
         });
     if cfg!(target_os = "macos") {
         wb = wb.with_user_agent(SAFARI_UA);
+    }
+    if extras.now_playing {
+        wb = wb.with_initialization_script_for_main_only(include_str!("webhost_media.js"), false);
     }
     if std::env::var_os("IRIE_PLAYER_DEBUG").is_some() {
         wb = wb.with_initialization_script_for_main_only(include_str!("webhost_debug.js"), false);
@@ -97,12 +119,17 @@ pub fn run(url: &str, touch_bar: bool) -> ! {
     #[cfg(target_os = "macos")]
     let tb_tap = crate::tap::Tap::realtime(48_000);
     #[cfg(target_os = "macos")]
-    let mut touch = if touch_bar {
+    let mut touch = if extras.touch_bar {
         objc2::MainThreadMarker::new()
             .and_then(|mtm| crate::touchbar::TouchBar::start(mtm, tb_tap.clone()))
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let mut media = objc2::MainThreadMarker::new()
+        .map(|mtm| crate::macmedia::Media::start(mtm, extras.menu_bar, extras.now_playing));
+    #[cfg(target_os = "macos")]
+    let art_proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     let tee = TeeTap {
         inner: std::io::stderr(),
@@ -158,16 +185,43 @@ pub fn run(url: &str, touch_bar: bool) -> ! {
                 let _ = webview.evaluate_script(&js);
             }
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-            Event::UserEvent(Ev::TouchBar(state)) =>
+            Event::UserEvent(Ev::TouchBar(state)) => {
+                if extras.now_playing
+                    && let Ok(json) = serde_json::to_string(&state)
+                {
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__irieMedia && window.__irieMedia.set({json})"
+                    ));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(t) = touch.as_mut() {
+                        t.set_state(&state);
+                    }
+                    if let Some(url) = media.as_mut().and_then(|m| m.set_state(&state)) {
+                        let proxy = art_proxy.clone();
+                        std::thread::spawn(move || {
+                            if let Some(bytes) = crate::macmedia::fetch_cover(&url) {
+                                let _ = proxy.send_event(Ev::Art(url, bytes));
+                            }
+                        });
+                    }
+                }
+            }
+            #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+            Event::UserEvent(Ev::Art(url, bytes)) =>
             {
                 #[cfg(target_os = "macos")]
-                if let Some(t) = touch.as_mut() {
-                    t.set_state(&state);
+                if let Some(m) = media.as_mut() {
+                    m.set_art(url, bytes);
                 }
             }
             Event::UserEvent(Ev::Quit) => {
                 #[cfg(target_os = "macos")]
-                drop(touch.take());
+                {
+                    drop(touch.take());
+                    drop(media.take());
+                }
                 let _ = webview.evaluate_script("window.irie && window.irie.cmd('disconnect')");
                 *control_flow = ControlFlow::Exit;
             }
