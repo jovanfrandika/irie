@@ -7,6 +7,7 @@ use crate::api::{
 use crate::explore::{self, List};
 use crate::history::{self, Play, Range};
 use crate::i18n::{tr, trf};
+use crate::playback::{Choice, Playback, Seek};
 use crate::visualizer::{self, Analyzer, FFT_SIZE};
 use crate::webplayer::{SpeakerEvent, WebSpeaker};
 use anyhow::Result;
@@ -276,9 +277,7 @@ pub struct App {
     pub tab: Tab,
     pub help: bool,
 
-    pub playback: Option<PlaybackState>,
-    playback_at: Instant,
-    seek: SeekControl,
+    pub playback: Playback,
 
     pub me: Option<User>,
     pub counts: Option<crate::api::LibraryCounts>,
@@ -320,8 +319,6 @@ pub struct App {
     pub queue: Option<Queue>,
     pub queue_state: TableState,
     pub up_next: crate::queue::UpNext,
-    /// The song that came up last.
-    last_up: String,
     /// Waiting for Spotify to line up a song to skip to.
     switching: bool,
 
@@ -329,9 +326,6 @@ pub struct App {
     pub save_form: Option<SaveForm>,
     /// Digits typed so far for an exact volume (`V`).
     pub volume_input: Option<String>,
-    volume: Choice<u8>,
-    repeat: Choice<&'static str>,
-    shuffle: Choice<bool>,
     /// The last frame of 3D cats, and when it was drawn.
     pub cats_cache: std::cell::RefCell<Option<(u64, ratatui::buffer::Buffer)>>,
     /// Where to save the volume of irie's own player, and what to start it at.
@@ -352,7 +346,6 @@ pub struct App {
     pub viz_bands: usize,
     autoconnected: bool,
     autoconnect: bool,
-    playback_loaded: bool,
     last_poll: Instant,
     profile_loaded: bool,
     /// Why the web player's audio can't be visualized, if it can't.
@@ -436,116 +429,6 @@ impl LyricsPicker {
     }
 }
 
-/// Where the user last seeked to, and whether Spotify has been told.
-#[derive(Default)]
-struct SeekControl {
-    /// The position chosen, and when.
-    target: Option<(u64, Instant)>,
-    sending: bool,
-    /// Seeked again while a request was out.
-    again: bool,
-    /// The track it was for.
-    uri: String,
-}
-
-impl SeekControl {
-    const HOLD: Duration = Duration::from_secs(4);
-    /// A report this close to where we expect to be means the seek landed.
-    const CLOSE_MS: u64 = 1_500;
-
-    /// Where playback should be now, while that's still fresher than what
-    /// Spotify reports.
-    fn expected(&self, playing: bool) -> Option<u64> {
-        let (ms, at) = self
-            .target
-            .filter(|(_, at)| self.sending || at.elapsed() < Self::HOLD)?;
-        Some(
-            ms + if playing {
-                at.elapsed().as_millis() as u64
-            } else {
-                0
-            },
-        )
-    }
-}
-
-/// What the user last chose for something Spotify keeps (volume, repeat,
-/// shuffle), and whether Spotify has been told.
-struct Choice<T> {
-    /// For the volume: whose.
-    device: Option<String>,
-    chosen: Option<(T, Instant)>,
-    sending: Option<T>,
-}
-
-enum Settled<T> {
-    /// Nothing chosen, or Spotify agrees.
-    Done,
-    /// Show the choice meanwhile.
-    Waiting(T),
-    /// Spotify said yes and didn't do it.
-    Ignored,
-}
-
-impl<T> Default for Choice<T> {
-    fn default() -> Self {
-        Self {
-            device: None,
-            chosen: None,
-            sending: None,
-        }
-    }
-}
-
-impl<T: Copy + PartialEq> Choice<T> {
-    const HOLD: Duration = Duration::from_secs(4);
-
-    /// Returns true if a request should start now.
-    fn choose(&mut self, v: T) -> bool {
-        self.chosen = Some((v, Instant::now()));
-        self.sending.is_none()
-    }
-
-    fn start(&mut self) -> Option<T> {
-        self.sending = self.chosen.map(|(v, _)| v);
-        self.sending
-    }
-
-    /// Returns true if it changed again while sending.
-    fn finish(&mut self) -> bool {
-        let sent = self.sending.take();
-        self.chosen.is_some_and(|(v, _)| Some(v) != sent)
-    }
-
-    /// Whether Spotify's report agrees with the choice yet. Its own player
-    /// can take 15 seconds to change repeat or shuffle.
-    fn settle(&mut self, reported: T) -> Settled<T> {
-        let Some((v, at)) = self.chosen else {
-            return Settled::Done;
-        };
-        // The report may be older than the request.
-        if self.sending.is_some() || at.elapsed() < Self::HOLD {
-            return Settled::Waiting(v);
-        }
-        if v != reported && at.elapsed() < Duration::from_secs(20) {
-            return Settled::Waiting(v);
-        }
-        self.chosen = None;
-        if v == reported {
-            Settled::Done
-        } else {
-            Settled::Ignored
-        }
-    }
-
-    /// The value to show instead of what Spotify reports, if still fresh.
-    fn held(&self) -> Option<T> {
-        self.chosen
-            .filter(|(_, at)| self.sending.is_some() || at.elapsed() < Self::HOLD)
-            .map(|(v, _)| v)
-    }
-}
-
 /// "67 chapters", and how many of them Spotify won't play for you.
 fn chapters_line(chapters: &[Track]) -> String {
     let (n, locked) = (
@@ -623,9 +506,7 @@ impl App {
             running: true,
             tab: Tab::Now,
             help: false,
-            playback: None,
-            playback_at: Instant::now(),
-            seek: SeekControl::default(),
+            playback: Playback::default(),
             me: None,
             counts: None,
             top_range: TimeRange::Short,
@@ -656,14 +537,10 @@ impl App {
             queue: None,
             queue_state: TableState::default(),
             up_next: Default::default(),
-            last_up: String::new(),
             switching: false,
             devices: None,
             save_form: None,
             volume_input: None,
-            volume: Choice::default(),
-            repeat: Choice::default(),
-            shuffle: Choice::default(),
             cats_cache: Default::default(),
             config_file: None,
             start_volume: None,
@@ -678,7 +555,6 @@ impl App {
             viz_bands: 48,
             autoconnected: false,
             autoconnect,
-            playback_loaded: false,
             last_poll: Instant::now(),
             profile_loaded: false,
             capture_problem: None,
@@ -844,11 +720,11 @@ impl App {
             return;
         }
         self.record_history();
-        let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
+        let playing = self.playback.is_playing();
         // A local player (web or librespot) pushes changes as they happen,
         // so polling is only a safety net there.
         let pushes = self.is_local() && self.speaker.is_some();
-        let waiting = self.repeat.chosen.is_some() || self.shuffle.chosen.is_some();
+        let waiting = self.playback.waiting();
         let every = match (waiting, playing && !pushes) {
             (true, _) => 3,
             (_, true) => 5,
@@ -934,9 +810,10 @@ impl App {
         let Some(id) = self.device_id.clone() else {
             return;
         };
-        self.watch.was_ours = self.is_local() || self.playback.is_none();
+        self.watch.was_ours = self.is_local() || self.playback.now.is_none();
         self.watch.old_id = Some(id);
         self.device_id = None;
+        self.playback.forget_player();
         self.note_player();
     }
 
@@ -994,6 +871,7 @@ impl App {
 
     pub fn playing_episode(&self) -> bool {
         self.playback
+            .now
             .as_ref()
             .and_then(|p| p.item.as_ref())
             .is_some_and(Track::is_episode)
@@ -1001,6 +879,7 @@ impl App {
 
     pub fn playing_chapter(&self) -> bool {
         self.playback
+            .now
             .as_ref()
             .and_then(|p| p.item.as_ref())
             .is_some_and(Track::is_chapter)
@@ -1169,7 +1048,7 @@ impl App {
         if !self.showing_text() {
             return;
         }
-        let Some(track) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
+        let Some(track) = self.playback.now.as_ref().and_then(|p| p.item.clone()) else {
             return;
         };
         self.fetch_lyrics(track);
@@ -1203,7 +1082,7 @@ impl App {
 
     /// Copy the current song's lyrics, getting them first if needed.
     fn copy_lyrics(&mut self) {
-        let Some(t) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
+        let Some(t) = self.playback.now.as_ref().and_then(|p| p.item.clone()) else {
             return self.error(tr("Nothing is playing"));
         };
         if t.is_chapter() {
@@ -1276,7 +1155,7 @@ impl App {
     // ---------- playback helpers ----------
 
     pub fn is_local(&self) -> bool {
-        match (&self.playback, &self.device_id) {
+        match (&self.playback.now, &self.device_id) {
             (Some(pb), Some(id)) => {
                 pb.device.as_ref().and_then(|d| d.id.as_deref()) == Some(id.as_str())
             }
@@ -1288,6 +1167,7 @@ impl App {
     fn target_device(&self) -> Option<String> {
         let active = self
             .playback
+            .now
             .as_ref()
             .and_then(|p| p.device.as_ref())
             .filter(|d| d.is_active)
@@ -1300,21 +1180,12 @@ impl App {
     }
 
     pub fn progress_ms(&self) -> u64 {
-        let Some(pb) = &self.playback else { return 0 };
-        let dur = pb.item.as_ref().map(|t| t.duration_ms).unwrap_or(u64::MAX);
-        if let Some(ms) = self.seek.expected(pb.is_playing) {
-            return ms.min(dur);
-        }
-        let base = pb.progress_ms.unwrap_or(0);
-        if pb.is_playing {
-            (base + self.playback_at.elapsed().as_millis() as u64).min(dur)
-        } else {
-            base
-        }
+        self.playback.progress_ms()
     }
 
     pub fn volume_pct(&self) -> Option<u8> {
         self.playback
+            .now
             .as_ref()?
             .device
             .as_ref()?
@@ -1323,18 +1194,13 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
-        let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
-        let progress = self.progress_ms();
-        if let Some(pb) = &mut self.playback {
-            pb.progress_ms = Some(progress);
-            pb.is_playing = !playing;
-            self.playback_at = Instant::now();
-        }
+        let playing = self.playback.is_playing();
+        self.playback.toggle();
         if self.speaker_cmd("toggle", serde_json::Value::Null) {
             return;
         }
         let api = self.api.clone();
-        if self.playback.is_none() {
+        if self.playback.now.is_none() {
             // Nothing active anywhere: wake up our own device.
             if let Some(id) = self.device_id.clone() {
                 self.command("play", async move { api.transfer(&id, true).await });
@@ -1352,7 +1218,7 @@ impl App {
             if self.switching {
                 return self.info(tr("Getting the next song ready…"));
             }
-            let now = self.playback.as_ref().and_then(|p| p.item.as_ref());
+            let now = self.playback.now.as_ref().and_then(|p| p.item.as_ref());
             let uri = now.map(|t| t.uri.clone()).unwrap_or_default();
             if let Some(t) = self.up_next.take(&uri) {
                 return self.hand_over(t, true);
@@ -1377,14 +1243,14 @@ impl App {
     }
 
     fn seek_by(&mut self, delta_ms: i64) {
-        let Some(pb) = &self.playback else { return };
+        let Some(pb) = &self.playback.now else { return };
         let dur = pb.item.as_ref().map(|t| t.duration_ms).unwrap_or(0);
         let uri = pb.item.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
         let pos = (self.progress_ms() as i64 + delta_ms).clamp(0, dur as i64) as u64;
-        self.seek.target = Some((pos, Instant::now()));
-        self.seek.uri = uri;
-        if self.seek.sending {
-            self.seek.again = true;
+        self.playback.seek.target = Some((pos, Instant::now()));
+        self.playback.seek.uri = uri;
+        if self.playback.seek.sending {
+            self.playback.seek.again = true;
         } else {
             self.send_seek();
         }
@@ -1394,8 +1260,8 @@ impl App {
     /// can't land out of order.
     fn send_seek(&mut self) {
         let pos = self.progress_ms();
-        self.seek.sending = true;
-        self.seek.again = false;
+        self.playback.seek.sending = true;
+        self.playback.seek.again = false;
         let speaker = self.speaker.clone().filter(|_| self.is_local());
         let api = self.api.clone();
         self.spawn(async move {
@@ -1411,13 +1277,13 @@ impl App {
     }
 
     fn on_seek_sent(&mut self, error: Option<String>) {
-        self.seek.sending = false;
+        self.playback.seek.sending = false;
         if let Some(e) = error {
-            self.seek = SeekControl::default();
+            self.playback.seek = Seek::default();
             self.error(e);
             return self.refresh_playback();
         }
-        if self.seek.again {
+        if self.playback.seek.again {
             return self.send_seek();
         }
         let tx = self.tx.clone();
@@ -1425,24 +1291,6 @@ impl App {
             tokio::time::sleep(Duration::from_millis(700)).await;
             let _ = tx.send(Msg::RefreshSoon);
         });
-    }
-
-    /// Spotify can report the old position for a moment after a seek; keep
-    /// the chosen one until a report agrees with it.
-    fn keep_seek(&mut self) {
-        let Some(pb) = &self.playback else { return };
-        let uri = pb.item.as_ref().map(|t| t.uri.as_str()).unwrap_or_default();
-        if uri != self.seek.uri {
-            self.seek.target = None;
-            return;
-        }
-        let Some(want) = self.seek.expected(pb.is_playing) else {
-            return;
-        };
-        let got = pb.progress_ms.unwrap_or(0);
-        if !self.seek.sending && got.abs_diff(want) <= SeekControl::CLOSE_MS {
-            self.seek.target = None;
-        }
     }
 
     /// Hand scrolling in time-synced lyrics lasts a few seconds, then they
@@ -1472,7 +1320,7 @@ impl App {
     }
 
     fn current_synced_line(&self) -> Option<usize> {
-        let t = self.playback.as_ref()?.item.as_ref()?;
+        let t = self.playback.now.as_ref()?.item.as_ref()?;
         match self.lyrics.get(&t.uri)? {
             Some(crate::lyrics::Lyrics::Synced(l)) => {
                 crate::lyrics::current_line(l, self.progress_ms())
@@ -1487,7 +1335,7 @@ impl App {
     }
 
     fn open_picker(&mut self) {
-        let Some(t) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
+        let Some(t) = self.playback.now.as_ref().and_then(|p| p.item.clone()) else {
             return self.error(tr("Play a song first"));
         };
         if t.is_episode() {
@@ -1598,6 +1446,7 @@ impl App {
     fn showing_synced(&self) -> bool {
         let uri = self
             .playback
+            .now
             .as_ref()
             .and_then(|p| p.item.as_ref())
             .map(|t| &t.uri);
@@ -1611,7 +1460,7 @@ impl App {
     /// why Now Playing shows the visualizer instead.
     pub fn no_lyrics(&self) -> Option<&'static str> {
         use crate::lyrics::Lyrics;
-        let t = self.playback.as_ref()?.item.as_ref()?;
+        let t = self.playback.now.as_ref()?.item.as_ref()?;
         if t.is_episode() {
             return None;
         }
@@ -1629,7 +1478,7 @@ impl App {
     }
 
     fn set_volume(&mut self, v: u8) {
-        let Some(d) = self.playback.as_mut().and_then(|p| p.device.as_mut()) else {
+        let Some(d) = self.playback.now.as_mut().and_then(|p| p.device.as_mut()) else {
             return self.error(tr("No active device; play something first"));
         };
         if d.volume_percent.is_none() {
@@ -1637,11 +1486,11 @@ impl App {
             return self.error(trf("{} doesn't let apps change its volume", &[&name]));
         }
         d.volume_percent = Some(v as u32);
-        self.volume.device = d.id.clone();
+        self.playback.volume.of = d.id.clone();
         if d.id.is_some() && d.id == self.device_id {
             self.volume_to_save = Some(v);
         }
-        if self.volume.choose(v) {
+        if self.playback.volume.choose(v) {
             self.send_volume();
         }
     }
@@ -1649,7 +1498,7 @@ impl App {
     /// One request at a time, always with the latest value, so quick presses
     /// can't overtake each other.
     fn send_volume(&mut self) {
-        let Some(v) = self.volume.start() else {
+        let Some(v) = self.playback.volume.start() else {
             return;
         };
         let api = self.api.clone();
@@ -1665,11 +1514,11 @@ impl App {
 
     fn on_volume_sent(&mut self, error: Option<String>) {
         if let Some(e) = error {
-            self.volume = Choice::default();
+            self.playback.volume = Choice::default();
             self.error(e);
             return self.refresh_playback();
         }
-        if self.volume.finish() {
+        if self.playback.volume.finish() {
             return self.send_volume();
         }
         // Settled: remember it for next time.
@@ -1681,45 +1530,8 @@ impl App {
         }
     }
 
-    /// Spotify reports the old volume for a moment after a change; keep
-    /// showing the chosen one meanwhile.
-    fn keep_chosen_volume(&mut self) {
-        let Some(d) = self.playback.as_mut().and_then(|p| p.device.as_mut()) else {
-            return;
-        };
-        if d.id == self.volume.device
-            && let Some(v) = self.volume.held()
-        {
-            d.volume_percent = Some(v as u32);
-        }
-    }
-
-    /// The same for repeat and shuffle.
-    fn keep_chosen_modes(&mut self) {
-        let Some(pb) = &mut self.playback else { return };
-        let reported = match pb.repeat_state.as_str() {
-            "context" => "context",
-            "track" => "track",
-            _ => "off",
-        };
-        let mut ignored = None;
-        match self.repeat.settle(reported) {
-            Settled::Waiting(r) => pb.repeat_state = r.into(),
-            Settled::Ignored => ignored = Some("Spotify didn't change repeat for this song"),
-            Settled::Done => {}
-        }
-        match self.shuffle.settle(pb.shuffle_state) {
-            Settled::Waiting(on) => pb.shuffle_state = on,
-            Settled::Ignored => ignored = Some("Spotify didn't change shuffle for this song"),
-            Settled::Done => {}
-        }
-        if let Some(why) = ignored {
-            self.error(tr(why));
-        }
-    }
-
     fn toggle_shuffle(&mut self) {
-        let Some(pb) = &mut self.playback else {
+        let Some(pb) = &mut self.playback.now else {
             return self.error(tr("No active device; play something first"));
         };
         if pb.disallows("toggling_shuffle") {
@@ -1728,13 +1540,13 @@ impl App {
         pb.shuffle_state = !pb.shuffle_state;
         let on = pb.shuffle_state;
         self.info(tr(if on { "Shuffle on" } else { "Shuffle off" }));
-        if self.shuffle.choose(on) {
+        if self.playback.shuffle.choose(on) {
             self.send_shuffle();
         }
     }
 
     fn send_shuffle(&mut self) {
-        let Some(on) = self.shuffle.start() else {
+        let Some(on) = self.playback.shuffle.start() else {
             return;
         };
         let api = self.api.clone();
@@ -1745,18 +1557,18 @@ impl App {
     }
 
     fn on_shuffle_sent(&mut self, error: Option<String>) {
-        if self.shuffle.finish() && error.is_none() {
+        if self.playback.shuffle.finish() && error.is_none() {
             return self.send_shuffle();
         }
         if let Some(e) = error {
-            self.shuffle = Choice::default();
+            self.playback.shuffle = Choice::default();
             self.error(e);
         }
         self.refresh_shortly();
     }
 
     fn cycle_repeat(&mut self) {
-        let Some(pb) = &mut self.playback else {
+        let Some(pb) = &mut self.playback.now else {
             return self.error(tr("No active device; play something first"));
         };
         let next = match pb.repeat_state.as_str() {
@@ -1773,13 +1585,13 @@ impl App {
         }
         pb.repeat_state = next.to_string();
         self.info(trf("Repeat: {}", &[&tr(next)]));
-        if self.repeat.choose(next) {
+        if self.playback.repeat.choose(next) {
             self.send_repeat();
         }
     }
 
     fn send_repeat(&mut self) {
-        let Some(mode) = self.repeat.start() else {
+        let Some(mode) = self.playback.repeat.start() else {
             return;
         };
         let api = self.api.clone();
@@ -1790,12 +1602,12 @@ impl App {
     }
 
     fn on_repeat_sent(&mut self, error: Option<String>) {
-        if self.repeat.finish() && error.is_none() {
+        if self.playback.repeat.finish() && error.is_none() {
             return self.send_repeat();
         }
         if let Some(e) = error {
             // Show how it really is again.
-            self.repeat = Choice::default();
+            self.playback.repeat = Choice::default();
             self.error(e);
         }
         self.refresh_shortly();
@@ -1889,18 +1701,14 @@ impl App {
 
     /// Another song started: skip it if it was removed from the queue.
     fn song_came_up(&mut self, uri: String) {
-        if uri.is_empty() || uri == self.last_up {
-            return;
-        }
-        self.last_up = uri;
-        if self.up_next.came_up(&self.last_up) {
+        if self.playback.came_up(&uri) && self.up_next.came_up(&uri) {
             self.skip(true);
         }
     }
 
     /// When the current song is about to end, hand over the next one.
     fn feed_queue(&mut self) {
-        let Some(pb) = self.playback.as_ref().filter(|p| p.is_playing) else {
+        let Some(pb) = self.playback.now.as_ref().filter(|p| p.is_playing) else {
             return;
         };
         let Some(t) = pb.item.as_ref().filter(|t| t.duration_ms > 0) else {
@@ -2006,7 +1814,7 @@ impl App {
 
     /// Whether the current song is liked: one question a song.
     fn load_liked(&mut self) {
-        let now = self.playback.as_ref().and_then(|p| p.item.as_ref());
+        let now = self.playback.now.as_ref().and_then(|p| p.item.as_ref());
         let Some(uri) = now.filter(|t| can_save(t)).map(|t| t.uri.clone()) else {
             return;
         };
@@ -2029,7 +1837,7 @@ impl App {
     fn chosen_track(&mut self) -> Option<Track> {
         let t = self
             .focused_track()
-            .or_else(|| self.playback.as_ref().and_then(|p| p.item.clone()));
+            .or_else(|| self.playback.now.as_ref().and_then(|p| p.item.clone()));
         match t {
             Some(t) if can_save(&t) => Some(t),
             Some(_) => {
@@ -2384,7 +2192,7 @@ impl App {
             };
         }
         match self.tab {
-            Tab::Now => self.playback.as_ref().and_then(|p| p.item.clone()),
+            Tab::Now => self.playback.now.as_ref().and_then(|p| p.item.clone()),
             Tab::Search => match self
                 .search_state
                 .selected()
@@ -2565,7 +2373,7 @@ impl App {
     /// Once we know both the playback state and our device ID, take over
     /// playback if nothing else is playing.
     fn maybe_autoconnect(&mut self) {
-        if !self.autoconnect || self.autoconnected || !self.playback_loaded {
+        if !self.autoconnect || self.autoconnected || !self.playback.loaded {
             return;
         }
         let Some(id) = self.device_id.clone() else {
@@ -2573,7 +2381,7 @@ impl App {
         };
         self.autoconnected = true;
         // "Playing" on the player irie had before a restart isn't.
-        let idle = self.playback.as_ref().is_none_or(|p| {
+        let idle = self.playback.now.as_ref().is_none_or(|p| {
             let on = p.device.as_ref().and_then(|d| d.id.as_ref());
             !p.is_playing || (on.is_some() && on == self.watch.old_id.as_ref())
         });
@@ -2619,7 +2427,7 @@ impl App {
     pub fn cat_mood(&self) -> (crate::cats::Mood, u64) {
         use crate::cats::Mood;
         let ticks = self.started.elapsed().as_millis() as u64;
-        let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
+        let playing = self.playback.is_playing();
         let a = &self.analyzer;
         if !playing {
             return (Mood::Sleep, ticks / 1000);
@@ -2659,27 +2467,20 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Playback(pb) => {
-                let uri = |p: &Option<PlaybackState>| {
-                    p.as_ref()
-                        .and_then(|p| p.item.as_ref())
-                        .map(|t| t.uri.clone())
-                };
-                if uri(&pb) != uri(&self.playback) {
+                let device = pb.as_ref().and_then(|p| p.device.as_ref()?.id.as_ref());
+                let ours = device.is_some() && device == self.device_id.as_ref();
+                let done = self.playback.report(pb, ours);
+                if done.new_song {
                     self.text_scroll = 0;
                     self.held_line = None;
                 }
-                let now = uri(&pb);
-                self.playback = pb;
-                // Spotify's reports can jump back to the last song for a
-                // while; irie's own player knows better.
-                if let Some(u) = now.filter(|_| !self.is_local()) {
-                    self.song_came_up(u);
+                // irie's own player says itself when a song comes up.
+                if !ours && let Some(uri) = self.playback.uri() {
+                    self.song_came_up(uri);
                 }
-                self.keep_chosen_volume();
-                self.keep_chosen_modes();
-                self.keep_seek();
-                self.playback_at = Instant::now();
-                self.playback_loaded = true;
+                if let Some(why) = done.ignored {
+                    self.error(tr(why));
+                }
                 self.maybe_autoconnect();
                 self.load_lyrics();
                 self.load_cover();
@@ -2877,7 +2678,7 @@ impl App {
                         // Spotify has said what's playing now.
                         self.watch.was_ours = false;
                         self.autoconnected = false;
-                        self.playback_loaded = false;
+                        self.playback.loaded = false;
                     }
                     self.device_id = Some(id);
                     self.note_player();
@@ -2902,6 +2703,7 @@ impl App {
                     self.error(tr("Web player went offline; reconnecting…"));
                 }
                 SpeakerEvent::Changed(playing, uri) => {
+                    self.playback.heard(&uri, playing);
                     if self.is_local() {
                         self.song_came_up(uri);
                     }
@@ -2924,7 +2726,7 @@ impl App {
                 SpeakerEvent::Control(action, value) => match action.as_str() {
                     "toggle" => self.toggle_play(),
                     "play" | "pause" => {
-                        let playing = self.playback.as_ref().is_some_and(|p| p.is_playing);
+                        let playing = self.playback.is_playing();
                         if playing != (action == "play") {
                             self.toggle_play();
                         }
@@ -2965,6 +2767,7 @@ impl App {
         }
         let url = self
             .playback
+            .now
             .as_ref()
             .and_then(|p| p.item.as_ref())
             .and_then(Track::cover_url)
@@ -3011,7 +2814,7 @@ impl App {
 
     /// Spotify has no stop: pause and go back to the start of the track.
     fn stop(&mut self) {
-        if self.playback.as_ref().is_some_and(|p| p.is_playing) {
+        if self.playback.is_playing() {
             self.toggle_play();
         }
         let back = self.progress_ms() as i64;
@@ -3024,7 +2827,7 @@ impl App {
         let Some(sp) = self.speaker.clone() else {
             return;
         };
-        let pb = self.playback.as_ref();
+        let pb = self.playback.now.as_ref();
         let track = pb.and_then(|p| p.item.as_ref());
         let device = pb.and_then(|p| p.device.as_ref());
         let playing = pb.is_some_and(|p| p.is_playing);
@@ -3086,13 +2889,13 @@ impl App {
             self.status = None;
         }
         // Track finished but no event yet (remote device): refresh.
-        if let Some(pb) = &self.playback
+        if let Some(pb) = &self.playback.now
             && pb.is_playing
             && let Some(t) = &pb.item
             && self.progress_ms() >= t.duration_ms
-            && self.playback_at.elapsed() > Duration::from_secs(1)
+            && self.playback.at.elapsed() > Duration::from_secs(1)
         {
-            self.playback_at = Instant::now() - Duration::from_millis(500);
+            self.playback.at = Instant::now() - Duration::from_millis(500);
             self.refresh_playback();
         }
     }
@@ -3503,7 +3306,7 @@ impl App {
                     if let Some(id) = d.id {
                         let api = self.api.clone();
                         self.info(trf("Switching to {}", &[&d.name]));
-                        let play = self.playback.as_ref().is_some_and(|p| p.is_playing);
+                        let play = self.playback.is_playing();
                         self.command("transfer", async move { api.transfer(&id, play).await });
                     }
                 }
@@ -3658,11 +3461,17 @@ mod tests {
             key(&mut app, KeyCode::Char('.'));
         }
         assert_eq!(app.progress_ms(), 90_000);
-        assert!(app.seek.sending && app.seek.again, "one request at a time");
+        assert!(
+            app.playback.seek.sending && app.playback.seek.again,
+            "one request at a time"
+        );
         app.on_msg(at("a", 60_000));
         assert_eq!(app.progress_ms(), 90_000, "ignores the stale report");
         app.on_msg(Msg::SeekSent(None));
-        assert!(app.seek.sending && !app.seek.again, "then the latest");
+        assert!(
+            app.playback.seek.sending && !app.playback.seek.again,
+            "then the latest"
+        );
         app.on_msg(Msg::SeekSent(None));
         app.on_msg(at("a", 70_000));
         assert_eq!(app.progress_ms(), 90_000, "still too far off to be ours");
@@ -3713,7 +3522,7 @@ mod tests {
             }))
         };
         let now = |app: &App| {
-            let pb = app.playback.as_ref().unwrap();
+            let pb = app.playback.now.as_ref().unwrap();
             (pb.repeat_state.clone(), pb.shuffle_state)
         };
         app.on_msg(old());
@@ -3727,15 +3536,15 @@ mod tests {
         press(&mut app, 'r');
         assert_eq!(now(&app).0, "off");
         // One request at a time, then straight to the latest.
-        assert_eq!(app.repeat.sending, Some("context"));
+        assert_eq!(app.playback.repeat.sending, Some("context"));
         app.on_msg(Msg::RepeatSent(None));
-        assert_eq!(app.repeat.sending, Some("off"));
+        assert_eq!(app.playback.repeat.sending, Some("off"));
         press(&mut app, 'r');
         // Refused: show what Spotify says.
         app.on_msg(Msg::RepeatSent(Some("repeat: no".into())));
         app.on_msg(old());
         assert_eq!(now(&app), ("off".into(), true));
-        assert_eq!(app.repeat.sending, None);
+        assert_eq!(app.playback.repeat.sending, None);
     }
 
     #[tokio::test]
@@ -3878,13 +3687,21 @@ mod tests {
         app.on_msg(reported("a", 50));
         press(&mut app, "+++");
         assert_eq!(app.volume_pct(), Some(65));
-        assert_eq!(app.volume.sending, Some(55), "one request at a time");
+        assert_eq!(
+            app.playback.volume.sending,
+            Some(55),
+            "one request at a time"
+        );
         app.on_msg(reported("a", 50));
         assert_eq!(app.volume_pct(), Some(65), "ignores the stale report");
         app.on_msg(Msg::VolumeSent(None));
-        assert_eq!(app.volume.sending, Some(65), "then straight to the latest");
+        assert_eq!(
+            app.playback.volume.sending,
+            Some(65),
+            "then straight to the latest"
+        );
         app.on_msg(Msg::VolumeSent(None));
-        assert_eq!(app.volume.sending, None);
+        assert_eq!(app.playback.volume.sending, None);
         app.on_msg(reported("a", 55));
         assert_eq!(app.volume_pct(), Some(65));
 
@@ -3898,8 +3715,8 @@ mod tests {
         // Another device has its own volume, and old choices expire.
         app.on_msg(reported("b", 20));
         assert_eq!(app.volume_pct(), Some(20));
-        app.volume.sending = None;
-        app.volume.chosen = Some((37, Instant::now() - Duration::from_secs(5)));
+        app.playback.volume.sending = None;
+        app.playback.volume.chosen = Some((37, Instant::now() - Duration::from_secs(5)));
         app.on_msg(reported("a", 80));
         assert_eq!(app.volume_pct(), Some(80));
     }

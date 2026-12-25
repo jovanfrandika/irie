@@ -15,6 +15,7 @@ mod lyrics;
 #[cfg(target_os = "macos")]
 mod macmedia;
 mod oauth;
+mod playback;
 mod player;
 mod queue;
 mod tap;

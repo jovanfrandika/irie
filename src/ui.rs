@@ -434,7 +434,7 @@ fn draw_update(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let device = app.playback.as_ref().and_then(|p| p.device.as_ref());
+    let device = app.playback.now.as_ref().and_then(|p| p.device.as_ref());
     let (txt, color) = match (device, &app.engine_error) {
         (_, Some(_)) => (tr("web player offline").to_string(), th().red),
         (Some(d), _) if app.is_local() => (format!("♪ {}", d.name), th().accent),
@@ -530,7 +530,7 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(outer, area);
     let [info, viz] = Layout::vertical([Constraint::Length(4), Constraint::Min(3)]).areas(inner);
 
-    let lines = match app.playback.as_ref().and_then(|p| p.item.as_ref()) {
+    let lines = match app.playback.now.as_ref().and_then(|p| p.item.as_ref()) {
         Some(t) => vec![
             Line::from(Span::styled(
                 t.name.clone(),
@@ -590,7 +590,7 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     if app.viz_mode == Mode::Cats {
         return draw_cats(f, app, viz);
     }
-    let remote = app.playback.as_ref().is_some_and(|p| p.is_playing) && !app.is_local();
+    let remote = app.playback.is_playing() && !app.is_local();
     if remote {
         let msg = Paragraph::new(vec![
             Line::from(""),
@@ -779,7 +779,7 @@ fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true })
     };
-    let Some(track) = app.playback.as_ref().and_then(|p| p.item.as_ref()) else {
+    let Some(track) = app.playback.now.as_ref().and_then(|p| p.item.as_ref()) else {
         return f.render_widget(note(tr("Play something to see its lyrics.")), area);
     };
     let episode = track.is_episode();
@@ -1073,6 +1073,7 @@ fn track_table<'a>(tracks: &'a [Track], current: Option<&'a str>, title: String)
 
 fn current_uri(app: &App) -> Option<String> {
     app.playback
+        .now
         .as_ref()
         .and_then(|p| p.item.as_ref())
         .map(|t| t.uri.clone())
@@ -1779,7 +1780,7 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(b, area);
     let [l1, l2, l3] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
 
-    let pb = app.playback.as_ref();
+    let pb = app.playback.now.as_ref();
     let playing = pb.is_some_and(|p| p.is_playing);
     let track = pb.and_then(|p| p.item.as_ref());
     let icon = if playing { "▶" } else { "⏸" };
@@ -2406,7 +2407,7 @@ mod tests {
             .collect();
         app.analyzer.peaks = vec![0.9; 40];
 
-        if let Some(pb) = &mut app.playback {
+        if let Some(pb) = &mut app.playback.now {
             pb.is_playing = false;
         }
         for (n, (w, h)) in [(200, 60), (100, 30), (60, 16), (20, 8)]
@@ -2598,6 +2599,7 @@ mod tests {
             app.show_lyrics = true;
             let uri = app
                 .playback
+                .now
                 .as_ref()
                 .and_then(|p| p.item.as_ref())
                 .map(|t| t.uri.clone())
