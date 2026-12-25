@@ -104,6 +104,15 @@ pub fn run(url: &str, extras: Extras) -> ! {
     if cfg!(target_os = "macos") {
         wb = wb.with_user_agent(SAFARI_UA);
     }
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewBuilderExtDarwin;
+        // WebKit's own process for the page can die (memory pressure, sleep)
+        // and leave an empty page behind. End with it; irie starts another.
+        wb = wb.with_on_web_content_process_terminate_handler(|| {
+            fail("the player's web page stopped")
+        });
+    }
     if extras.now_playing {
         wb = wb.with_initialization_script_for_main_only(include_str!("webhost_media.js"), false);
     }

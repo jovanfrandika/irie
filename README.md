@@ -38,7 +38,7 @@ terminal.
   [LRCLIB](https://lrclib.net), a free and open lyrics database. Only the
   track's title, artist, album and length are sent to look them up. Wrong or
   missing? `F` searches LRCLIB and remembers the lyrics you pick for that
-  song, in `lyrics.json` on this computer.
+  song, in `lyrics.json` on this computer. `c` copies the lyrics.
 - **Podcasts**: the shows you follow, with release dates, progress and resume.
   Now Playing shows an episode's transcript if the podcast publishes one in
   its feed, following the audio when it's timed, or the episode notes if not.
@@ -163,6 +163,7 @@ irie logout
 | `↑` `↓` | (lyrics) scroll; synced lyrics follow the song again after a few seconds |
 | `f` | (lyrics) follow the song, or stay put |
 | `F` | find the right lyrics for the song and remember the pick |
+| `c` | copy the song's lyrics to the clipboard |
 | `/` | search |
 | `j` `k` `↑` `↓` `g` `G` | move in lists |
 | `enter` | play / open |
@@ -207,7 +208,8 @@ Your login token is saved with `0600` permissions in the same directory.
 
 ### Themes
 
-Set `theme` in the config, or press `T` to try them while irie runs:
+Press `T` to go through them while irie runs, or set `theme` in the config.
+irie remembers the last one, and the visualizer style, in the config.
 
 | Theme | Look |
 | --- | --- |

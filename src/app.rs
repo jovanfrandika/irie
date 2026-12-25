@@ -13,7 +13,7 @@ use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::TableState;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -238,6 +238,12 @@ pub enum Msg {
     Info(String),
     Error(String),
     Speaker(SpeakerEvent),
+    /// irie's player was started again.
+    PlayerStarted(std::result::Result<Arc<WebSpeaker>, String>),
+    /// Whether Spotify still lists irie's player; `None` if it couldn't say.
+    PlayerListed(Option<bool>),
+    /// A newer irie.
+    Update(Option<String>),
 }
 
 pub struct App {
@@ -246,6 +252,19 @@ pub struct App {
     pub device_id: Option<String>,
     pub device_name: String,
     tx: UnboundedSender<Msg>,
+    /// How to start irie's player again, and when to.
+    player_spec: Option<crate::webplayer::Spec>,
+    watch: crate::player::Watch,
+    player_file: Option<std::path::PathBuf>,
+    /// Wall-clock time of the last poll: a jump means the computer slept.
+    last_wall: SystemTime,
+    /// A newer version than this one, and one whose banner was hidden.
+    pub update: Option<String>,
+    pub update_hidden: Option<String>,
+    pub update_file: Option<std::path::PathBuf>,
+    update_asked: Option<SystemTime>,
+    /// Copy this song's lyrics once they're here.
+    copy_when_loaded: Option<String>,
     pub running: bool,
     pub tab: Tab,
     pub help: bool,
@@ -510,6 +529,15 @@ impl App {
             device_id: None,
             device_name,
             tx,
+            player_spec: None,
+            watch: Default::default(),
+            player_file: None,
+            last_wall: SystemTime::now(),
+            update: None,
+            update_hidden: None,
+            update_file: None,
+            update_asked: None,
+            copy_when_loaded: None,
             running: true,
             tab: Tab::Now,
             help: false,
@@ -719,6 +747,8 @@ impl App {
     /// Periodic poll: often while playing, rarely otherwise, never while
     /// Spotify has asked irie to pause.
     pub fn poll(&mut self) {
+        self.watch_player();
+        self.check_update();
         if self.api.rate_limit_remaining().is_some() {
             return;
         }
@@ -732,6 +762,138 @@ impl App {
             self.last_poll = Instant::now();
             self.refresh_playback();
         }
+    }
+
+    /// Keep irie's player running with `spec`, noting its device in `file`.
+    pub fn keep_player(&mut self, spec: crate::webplayer::Spec, file: std::path::PathBuf) {
+        crate::player::Note::write(&file, None);
+        self.player_spec = Some(spec);
+        self.player_file = Some(file);
+        self.watch.starting();
+    }
+
+    fn note_player(&self) {
+        if let Some(f) = &self.player_file {
+            crate::player::Note::write(f, self.device_id.as_deref());
+        }
+    }
+
+    /// Every second: notice sleep, and bring back a player that's gone.
+    fn watch_player(&mut self) {
+        use crate::player::{NAP, Task};
+        let now = SystemTime::now();
+        let gap = now.duration_since(self.last_wall).unwrap_or_default();
+        self.last_wall = now;
+        if self.player_spec.is_none() {
+            return;
+        }
+        if gap >= NAP {
+            log::warn!("woke up after {}s", gap.as_secs());
+            self.watch.woke(gap);
+        }
+        // `irie play` found that Spotify doesn't know our player anymore.
+        if let Some(f) = &self.player_file
+            && let Some(id) = crate::player::restart_asked(f)
+            && self.device_id.as_deref() == Some(id.as_str())
+        {
+            self.watch.restart_now();
+        }
+        match self.watch.take_due() {
+            Some(Task::Check) => self.check_player(),
+            Some(Task::RestartIfQuiet) if self.player_heard() => {}
+            Some(Task::RestartIfQuiet | Task::Restart) => self.restart_player(),
+            None => {}
+        }
+    }
+
+    /// irie's player is making sound, or started playing since waking up.
+    fn player_heard(&self) -> bool {
+        let mut buf = [0.0; 2048];
+        self.watch.started_since_wake()
+            || self
+                .speaker
+                .as_ref()
+                .is_some_and(|sp| sp.tap.snapshot(&mut buf) && buf.iter().any(|s| s.abs() > 1e-4))
+    }
+
+    fn check_player(&self) {
+        let Some(id) = self.device_id.clone() else {
+            return;
+        };
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let listed = api
+                .devices()
+                .await
+                .inspect_err(|e| log::warn!("checking the player: {e:#}"))
+                .ok()
+                .map(|ds| ds.iter().any(|d| d.id.as_deref() == Some(id.as_str())));
+            let _ = tx.send(Msg::PlayerListed(listed));
+        });
+    }
+
+    /// The player is gone: forget its device, but remember whether it was
+    /// the one in use.
+    fn lose_player(&mut self) {
+        let Some(id) = self.device_id.clone() else {
+            return;
+        };
+        self.watch.was_ours = self.is_local() || self.playback.is_none();
+        self.watch.old_id = Some(id);
+        self.device_id = None;
+        self.note_player();
+    }
+
+    fn restart_player(&mut self) {
+        let Some(spec) = self.player_spec.clone() else {
+            return;
+        };
+        log::warn!("starting the player again");
+        self.lose_player();
+        self.watch.starting();
+        self.engine_error = None;
+        self.touch_bar_state = None;
+        let old = self.speaker.take();
+        if let Some(o) = &old {
+            o.retire();
+        }
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Some(o) = old {
+                o.shutdown().await;
+            }
+            let started = WebSpeaker::spawn(&spec).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::PlayerStarted(started));
+        });
+    }
+
+    /// Look for a newer irie; the answer is kept for a day.
+    fn check_update(&mut self) {
+        let recent = |t: SystemTime| t.elapsed().is_ok_and(|e| e < Duration::from_secs(3600));
+        let Some(file) = self.update_file.clone() else {
+            return;
+        };
+        if self.update_asked.is_some_and(recent) {
+            return;
+        }
+        self.update_asked = Some(SystemTime::now());
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match crate::update::check(&file).await {
+                Ok(v) => {
+                    let _ = tx.send(Msg::Update(v));
+                }
+                // Not worth interrupting anyone over.
+                Err(e) => log::info!("update check: {e:#}"),
+            }
+        });
+    }
+
+    /// The newer version to tell the user about.
+    pub fn update_banner(&self) -> Option<&str> {
+        self.update
+            .as_deref()
+            .filter(|v| self.update_hidden.as_deref() != Some(v))
     }
 
     pub fn playing_episode(&self) -> bool {
@@ -914,6 +1076,10 @@ impl App {
         let Some(track) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
             return;
         };
+        self.fetch_lyrics(track);
+    }
+
+    fn fetch_lyrics(&mut self, track: Track) {
         if track.uri.is_empty()
             || self.lyrics.contains_key(&track.uri)
             || self.lyrics_failed.as_deref() == Some(track.uri.as_str())
@@ -937,6 +1103,34 @@ impl App {
                 lyrics,
             });
         });
+    }
+
+    /// Copy the current song's lyrics, getting them first if needed.
+    fn copy_lyrics(&mut self) {
+        let Some(t) = self.playback.as_ref().and_then(|p| p.item.clone()) else {
+            return self.error(tr("Nothing is playing"));
+        };
+        if t.is_chapter() {
+            return self.error(tr("There are no lyrics to copy"));
+        }
+        if let Some(Some(l)) = self.lyrics.get(&t.uri) {
+            let text = l.text();
+            return self.copy_text(text);
+        }
+        self.copy_when_loaded = Some(t.uri.clone());
+        self.lyrics_failed = None;
+        self.info(tr("Getting the lyrics…"));
+        self.fetch_lyrics(t);
+    }
+
+    fn copy_text(&mut self, text: Option<String>) {
+        let Some(text) = text else {
+            return self.error(tr("There are no lyrics to copy"));
+        };
+        match crate::clipboard::copy(&text) {
+            Ok(()) => self.info(trf("Copied the lyrics: {} lines", &[&text.lines().count()])),
+            Err(e) => self.error(trf("Couldn't copy: {}", &[&format!("{e:#}")])),
+        }
     }
 
     pub fn refresh_playback(&self) {
@@ -1000,7 +1194,9 @@ impl App {
             .playback
             .as_ref()
             .and_then(|p| p.device.as_ref())
-            .filter(|d| d.is_active);
+            .filter(|d| d.is_active)
+            // Spotify can go on naming the player irie had before.
+            .filter(|d| d.id.is_none() || d.id != self.watch.old_id);
         match active {
             Some(d) => d.id.clone(),
             None => self.device_id.clone(),
@@ -1851,7 +2047,11 @@ impl App {
             return;
         };
         self.autoconnected = true;
-        let idle = self.playback.as_ref().is_none_or(|p| !p.is_playing);
+        // "Playing" on the player irie had before a restart isn't.
+        let idle = self.playback.as_ref().is_none_or(|p| {
+            let on = p.device.as_ref().and_then(|d| d.id.as_ref());
+            !p.is_playing || (on.is_some() && on == self.watch.old_id.as_ref())
+        });
         if !idle {
             return;
         }
@@ -1958,6 +2158,13 @@ impl App {
             Msg::Lyrics { uri, bound, .. }
                 if self.lyrics_bindings.get(&uri).map(|b| b.id) != bound => {}
             Msg::Lyrics { uri, lyrics, .. } => {
+                if self.copy_when_loaded.as_ref() == Some(&uri) {
+                    self.copy_when_loaded = None;
+                    match &lyrics {
+                        Some(l) => self.copy_text(l.text()),
+                        None => self.error(tr("Couldn't get the lyrics; try again")),
+                    }
+                }
                 if lyrics.is_none() {
                     // Failed lookup: forget it so the next track change retries.
                     self.lyrics.remove(&uri);
@@ -2090,9 +2297,28 @@ impl App {
                 }
                 self.error(s);
             }
+            Msg::Update(v) => self.update = v,
+            Msg::PlayerListed(Some(true)) => {}
+            Msg::PlayerListed(Some(false)) => self.watch.restart_now(),
+            Msg::PlayerListed(None) => self.watch.check_again(),
+            Msg::PlayerStarted(Ok(sp)) => self.speaker = Some(sp),
+            Msg::PlayerStarted(Err(e)) => {
+                self.engine_error = Some("web player stopped".into());
+                self.watch.exited();
+                self.error(e);
+            }
             Msg::Speaker(ev) => match ev {
                 SpeakerEvent::Ready(id) => {
+                    self.watch.ready();
+                    if self.watch.was_ours {
+                        // Started again: pick up where the last one was, once
+                        // Spotify has said what's playing now.
+                        self.watch.was_ours = false;
+                        self.autoconnected = false;
+                        self.playback_loaded = false;
+                    }
                     self.device_id = Some(id);
+                    self.note_player();
                     // Start where it was left.
                     if let (Some(v), Some(sp)) = (self.start_volume, self.speaker.clone()) {
                         tokio::spawn(async move {
@@ -2109,8 +2335,14 @@ impl App {
                         let _ = tx.send(Msg::RefreshSoon);
                     });
                 }
-                SpeakerEvent::NotReady => self.error(tr("Web player went offline; reconnecting…")),
-                SpeakerEvent::Changed => {
+                SpeakerEvent::NotReady => {
+                    self.watch.offline();
+                    self.error(tr("Web player went offline; reconnecting…"));
+                }
+                SpeakerEvent::Changed(playing) => {
+                    if playing {
+                        self.watch.started_at = Some(Instant::now());
+                    }
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2118,6 +2350,11 @@ impl App {
                     });
                 }
                 SpeakerEvent::Error(e) => self.error(e),
+                SpeakerEvent::Fatal(e) => {
+                    // Once it has worked, an error like this passes.
+                    self.watch.hopeless = !self.watch.ever_ready;
+                    self.error(e);
+                }
                 SpeakerEvent::Capture(problem) => self.capture_problem = problem,
                 SpeakerEvent::Control(action, value) => match action.as_str() {
                     "toggle" => self.toggle_play(),
@@ -2143,13 +2380,14 @@ impl App {
                     "stop" => self.stop(),
                     "repeat" => self.cycle_repeat(),
                     "theme" => self.cycle_theme(),
-                    "visual" => self.viz_mode = self.viz_mode.next(),
+                    "visual" => self.cycle_visual(),
                     _ => {}
                 },
                 SpeakerEvent::Exited => {
                     self.engine_error = Some("web player stopped".into());
-                    self.device_id = None;
-                    self.error(tr("The web player stopped; restart irie to play here"));
+                    self.lose_player();
+                    self.watch.exited();
+                    self.error(tr("The web player stopped; starting it again…"));
                 }
             },
         }
@@ -2186,10 +2424,24 @@ impl App {
         let next = crate::theme::th().name.next();
         crate::theme::set(next);
         self.load_cover();
-        self.info(trf(
-            "Theme: {} (add theme = \"{}\" to your config to keep it)",
-            &[&next.label(), &next.label()],
-        ));
+        self.info(trf("Theme: {}", &[&next.label()]));
+        self.keep_look(|file| crate::config::Config::save_theme(file, next));
+    }
+
+    fn cycle_visual(&mut self) {
+        let next = self.viz_mode.next();
+        self.viz_mode = next;
+        self.keep_look(|file| crate::config::Config::save_visualizer(file, next));
+    }
+
+    /// Save a look to the config, to start with it next time.
+    fn keep_look(&mut self, save: impl FnOnce(&std::path::Path) -> Result<()>) {
+        if let Some(Err(e)) = self.config_file.as_deref().map(save) {
+            self.error(trf(
+                "Couldn't save to your config: {}",
+                &[&format!("{e:#}")],
+            ));
+        }
     }
 
     /// Spotify has no stop: pause and go back to the start of the track.
@@ -2334,7 +2586,7 @@ impl App {
             KeyCode::Char('s') => self.toggle_shuffle(),
             KeyCode::Char('r') => self.cycle_repeat(),
             KeyCode::Char('d') => self.open_devices(),
-            KeyCode::Char('v') => self.viz_mode = self.viz_mode.next(),
+            KeyCode::Char('v') => self.cycle_visual(),
             KeyCode::Char('L') => {
                 // From another tab, L goes to the words rather than hiding them.
                 let show = self.tab != Tab::Now || !self.showing_text();
@@ -2350,6 +2602,8 @@ impl App {
                 }
             }
             KeyCode::Char('F') => self.open_picker(),
+            KeyCode::Char('c') => self.copy_lyrics(),
+            KeyCode::Char('U') => self.update_hidden = self.update.clone(),
             KeyCode::Char('f') if self.tab == Tab::Now && self.showing_synced() => {
                 self.toggle_follow()
             }

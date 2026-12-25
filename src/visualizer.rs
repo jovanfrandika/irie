@@ -9,11 +9,17 @@ const MIN_HZ: f32 = 35.0;
 const MAX_HZ: f32 = 16_000.0;
 const FLOOR_DB: f32 = -62.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Named in the config as on screen (see `label`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
+    #[default]
+    #[serde(rename = "spectrum")]
     Bars,
+    #[serde(rename = "mirror")]
     Mirror,
+    #[serde(rename = "oscilloscope")]
     Wave,
+    #[serde(rename = "cats")]
     Cats,
 }
 

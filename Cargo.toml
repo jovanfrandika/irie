@@ -1,6 +1,6 @@
 [package]
 name = "irie"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 description = "A Spotify client for the terminal: play music, visualize audio, browse playlists, manage the queue, and host Jams."
 license = "MIT"
@@ -35,6 +35,10 @@ base64 = "0.22"
 sha2 = "0.10"
 getrandom = "0.3"
 sys-locale = "0.3"
+
+[dev-dependencies]
+# A clock tests can skip ahead.
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 # The web player (Spotify's Web Playback SDK in the system web view) only works
 # where the system web view supports DRM: WebKit on macOS, WebView2 on Windows.

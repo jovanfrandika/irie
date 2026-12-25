@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Where to read about setting up a Spotify app for irie.
 pub const SETUP_URL: &str = "https://github.com/jovanfrandika/irie#set-up-your-spotify-app";
@@ -34,8 +34,14 @@ pub struct Config {
     /// Show irie in the system's Now Playing and answer the media keys,
     /// AirPods and headphone buttons (macOS).
     pub now_playing: bool,
+    /// Look for a newer irie once a day, and say so when there is one.
+    pub update_check: bool,
     /// Color theme: see `ThemeName` ("dark", "ocean", "auto", ...).
+    /// irie keeps it up to date when you change it.
     pub theme: crate::theme::ThemeName,
+    /// Visualizer style: "spectrum", "mirror", "oscilloscope" or "cats".
+    /// Kept up to date like the theme.
+    pub visualizer: crate::visualizer::Mode,
     /// Language of irie's own words: "auto" (the system's), "en", "ja",
     /// "zh-Hant" or "zh-Hans".
     pub language: String,
@@ -54,31 +60,39 @@ impl Default for Config {
             autoconnect: true,
             player_url: "https://irie.frandika.com/player".into(),
             theme: crate::theme::ThemeName::Dark,
+            visualizer: Default::default(),
             history: true,
             touch_bar: true,
             menu_bar: true,
             now_playing: true,
+            update_check: true,
             language: "auto".into(),
             volume: None,
         }
     }
 }
 
-/// `raw` with its top-level `volume` set to `volume`: the line replaced if
-/// there is one, otherwise added before the first table.
-fn with_volume(raw: &str, volume: u8) -> String {
-    let line = format!("volume = {volume}         # irie's own player; saved when you change it");
+/// `raw` with its top-level `key` set to `value` (as TOML): the line changed
+/// if there is one, keeping its comment, otherwise added before the first
+/// table with `note` as its comment.
+fn with_key(raw: &str, key: &str, value: &str, note: &str) -> String {
     let mut lines: Vec<String> = raw.lines().map(String::from).collect();
     let tables = lines
         .iter()
         .position(|l| l.trim_start().starts_with('['))
         .unwrap_or(lines.len());
-    let is_volume = |l: &str| {
+    let sets_key = |l: &String| {
         l.trim_start()
-            .strip_prefix("volume")
+            .strip_prefix(key)
             .is_some_and(|rest| rest.trim_start().starts_with('='))
     };
-    match lines[..tables].iter().position(|l| is_volume(l)) {
+    let at = lines[..tables].iter().position(sets_key);
+    // None of the values irie saves can contain a #.
+    let comment = at
+        .and_then(|i| lines[i].split_once('#'))
+        .map_or(note, |(_, c)| c.trim());
+    let line = format!("{:<24} # {comment}", format!("{key} = {value}"));
+    match at {
         Some(i) => lines[i] = line,
         None => lines.insert(tables, line),
     }
@@ -124,6 +138,15 @@ impl Paths {
         self.config_dir.join("lyrics.json")
     }
 
+    /// Which device the running irie's player is, for the CLI.
+    pub fn player_file(&self) -> PathBuf {
+        self.config_dir.join("player.json")
+    }
+
+    pub fn update_file(&self) -> PathBuf {
+        self.cache_dir.join("update.json")
+    }
+
     pub fn token_file(&self) -> PathBuf {
         self.config_dir.join("token.json")
     }
@@ -139,15 +162,30 @@ impl Config {
         toml::from_str(&raw).with_context(|| format!("invalid config at {}", path.display()))
     }
 
-    /// Save `volume` into the config file at `path`, changing only that line
-    /// so comments and everything else stay as they are.
-    pub fn save_volume(path: &std::path::Path, volume: u8) -> Result<()> {
+    pub fn save_volume(path: &Path, volume: u8) -> Result<()> {
+        let note = "irie's own player; saved when you change it";
+        Self::save(path, "volume", &volume.to_string(), note)
+    }
+
+    pub fn save_theme(path: &Path, theme: crate::theme::ThemeName) -> Result<()> {
+        let value = format!("\"{}\"", theme.label());
+        Self::save(path, "theme", &value, "saved when you change it (T)")
+    }
+
+    pub fn save_visualizer(path: &Path, mode: crate::visualizer::Mode) -> Result<()> {
+        let value = format!("\"{}\"", mode.label());
+        Self::save(path, "visualizer", &value, "saved when you change it (v)")
+    }
+
+    /// Save one setting into the config file at `path`, changing only that
+    /// line so comments and everything else stay as they are.
+    fn save(path: &Path, key: &str, value: &str, note: &str) -> Result<()> {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let text = with_volume(&raw, volume);
+        let text = with_key(&raw, key, value, note);
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, text)?;
         if let Ok(meta) = std::fs::metadata(path) {
@@ -167,26 +205,52 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::with_volume;
+    use super::*;
 
     #[test]
-    fn saves_volume_keeping_the_rest() {
+    fn saves_a_setting_keeping_the_rest() {
         let raw = "# mine\nclient_id = \"x\"   # keep\nvolume = 80\n";
         assert_eq!(
-            with_volume(raw, 35),
-            "# mine\nclient_id = \"x\"   # keep\nvolume = 35         # irie's own player; saved when you change it\n"
+            with_key(raw, "volume", "35", "new"),
+            "# mine\nclient_id = \"x\"   # keep\nvolume = 35              # new\n"
         );
-        let out = with_volume("client_id = \"x\"\n", 7);
-        assert!(out.starts_with("client_id = \"x\"\nvolume = 7 "));
+        // Its own comment stays.
+        assert_eq!(
+            with_key(
+                "theme = \"dark\" # I like it\n",
+                "theme",
+                "\"ocean\"",
+                "new"
+            ),
+            "theme = \"ocean\"          # I like it\n"
+        );
         // Before any table, so it stays a top-level key.
-        let out = with_volume("a = 1\n[extra]\nvolume_x = 2\n", 50);
+        let out = with_key("a = 1\n[extra]\nvolume_x = 2\n", "volume", "50", "");
         assert!(out.starts_with("a = 1\nvolume = 50 "));
         assert!(out.ends_with("[extra]\nvolume_x = 2\n"));
-        assert!(
-            toml::from_str::<super::Config>(&with_volume("client_id = \"x\"", 12))
-                .unwrap()
-                .volume
-                == Some(12)
-        );
+    }
+
+    #[test]
+    fn every_look_loads_again() {
+        use crate::{theme::ThemeName, visualizer::Mode};
+        let dir = std::env::temp_dir().join(format!("irie-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            config_dir: dir.clone(),
+            cache_dir: dir.clone(),
+        };
+        let file = paths.config_file();
+        std::fs::write(&file, "client_id = \"x\"\n").unwrap();
+        let mut mode = Mode::default();
+        for theme in ThemeName::ALL {
+            Config::save_theme(&file, theme).unwrap();
+            Config::save_visualizer(&file, mode).unwrap();
+            Config::save_volume(&file, 12).unwrap();
+            let cfg = Config::load(&paths).unwrap();
+            assert_eq!((cfg.theme, cfg.visualizer), (theme, mode));
+            assert_eq!((cfg.volume, cfg.client_id.as_str()), (Some(12), "x"));
+            mode = mode.next();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

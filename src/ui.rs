@@ -74,8 +74,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Block::new().style(Style::new().bg(th().bg).fg(th().fg)),
         f.area(),
     );
-    let [header, body, player, footer] = Layout::vertical([
+    let banner = app.update_banner().is_some() && f.area().height >= 16;
+    let [header, news, body, player, footer] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(banner as u16),
         Constraint::Min(5),
         Constraint::Length(5),
         Constraint::Length(1),
@@ -83,6 +85,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(f.area());
 
     draw_header(f, app, header);
+    if banner {
+        draw_update(f, app, news);
+    }
     let cur = current_uri(app);
     let tab = app.tab;
     if tab != Tab::Library
@@ -319,6 +324,31 @@ fn draw_save_form(f: &mut Frame, app: &App, form: &SaveForm) {
     );
 }
 
+/// One line about a newer irie.
+fn draw_update(f: &mut Frame, app: &App, area: Rect) {
+    let Some(new) = app.update_banner() else {
+        return;
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            format!(
+                " {}",
+                trf(
+                    "irie {} is out (you have {})",
+                    &[&new, &crate::update::VERSION]
+                )
+            ),
+            Style::new().fg(th().gold).bold(),
+        ),
+        Span::styled(
+            format!("  {}", crate::update::how()),
+            Style::new().fg(th().accent),
+        ),
+        Span::styled(format!("  U {}", tr("hide")), Style::new().fg(th().dim)),
+    ]);
+    f.render_widget(line, area);
+}
+
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let device = app.playback.as_ref().and_then(|p| p.device.as_ref());
     let (txt, color) = match (device, &app.engine_error) {
@@ -362,8 +392,15 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         let keep = app.engine_error.is_some() || fits(&only_open, dev_width);
         (only_open, if keep { dev_width } else { 0 })
     };
+    // The version, when nothing else needs the room.
+    let version = format!("{}  ", crate::update::VERSION);
+    let version = if fits(&titles, dev_width + version.len() as u16) {
+        version
+    } else {
+        String::new()
+    };
     let [logo, tabs, dev] = Layout::horizontal([
-        Constraint::Length(LOGO),
+        Constraint::Length(LOGO + version.len() as u16),
         Constraint::Min(10),
         Constraint::Length(dev_width),
     ])
@@ -374,6 +411,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Span::styled("r", Style::new().fg(th().gold).bold()),
             Span::styled("i", Style::new().fg(th().red).bold()),
             Span::styled("e ", Style::new().fg(th().accent).bold()),
+            Span::styled(version, Style::new().fg(th().dim)),
         ]),
         logo,
     );
@@ -1794,6 +1832,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     "follow"
                 },
             ),
+            ("c", "copy"),
             ("F", "find lyrics"),
             ("L", "visualizer"),
             ("space", "play/pause"),
@@ -1892,6 +1931,7 @@ fn draw_help(f: &mut Frame) {
         ("v", "cycle visualizer style"),
         ("L", "show lyrics / transcript"),
         ("F", "find and pick the right lyrics"),
+        ("c", "copy the lyrics"),
         ("f", "lyrics follow the song, or stay put"),
         ("T", "cycle color theme"),
         ("S", "save played songs as a playlist"),
@@ -1924,7 +1964,10 @@ fn draw_help(f: &mut Frame) {
         })
         .collect();
     f.render_widget(
-        Paragraph::new(lines).block(block(tr("Keys · any key to close"))),
+        Paragraph::new(lines).block(
+            block(tr("Keys · any key to close"))
+                .title_bottom(format!(" irie {} ", crate::update::VERSION)),
+        ),
         area,
     );
 }
@@ -1936,6 +1979,30 @@ mod tests {
     use crate::app::Msg;
     use ratatui::{Terminal, backend::TestBackend};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn says_when_a_newer_irie_is_out() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let mut screen = |app: &mut App| {
+            term.draw(|f| draw(f, app)).unwrap();
+            format!("{}", term.backend())
+        };
+        let shown = screen(&mut app);
+        assert!(shown.contains(crate::update::VERSION));
+        assert!(!shown.contains("is out"));
+        app.on_msg(Msg::Update(Some("99.0.0".into())));
+        assert!(screen(&mut app).contains("irie 99.0.0 is out"));
+        let hide = KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE);
+        app.on_event(Event::Key(hide));
+        assert!(!screen(&mut app).contains("is out"));
+        // The next one shows again.
+        app.on_msg(Msg::Update(Some("99.0.1".into())));
+        assert!(screen(&mut app).contains("irie 99.0.1 is out"));
+    }
 
     #[test]
     fn wraps_words_and_japanese() {

@@ -8,6 +8,7 @@ use crate::tap::Tap;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
@@ -15,6 +16,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub struct WebSpeaker {
     stdin: Mutex<Writer>,
     proc: Mutex<HostProc>,
+    /// Being replaced: nothing it still says matters.
+    retired: AtomicBool,
     /// Captured audio output, for the visualizer.
     pub tap: Tap,
 }
@@ -24,9 +27,11 @@ pub struct WebSpeaker {
 pub enum SpeakerEvent {
     Ready(String),
     NotReady,
-    Changed,
+    /// Another track, or paused or started (true: it's playing).
+    Changed(bool),
     Error(String),
-    /// A Touch Bar button was tapped (prev, toggle, stop, next, repeat, theme, visual).
+    /// An error that starting the player again won't fix.
+    Fatal(String),
     /// A button on the Touch Bar, in the menu bar or the media keys:
     /// the action, and a value for some (volume, seek position).
     Control(String, Option<f64>),
@@ -35,17 +40,35 @@ pub enum SpeakerEvent {
     Exited,
 }
 
+/// Everything needed to start the player, and to start it again.
+#[derive(Clone)]
+pub struct Spec {
+    pub url: String,
+    pub name: String,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub extras: crate::webhost::Extras,
+    pub auth: Arc<Auth>,
+    pub tx: UnboundedSender<Msg>,
+}
+
 impl WebSpeaker {
-    pub async fn spawn(
-        url: &str,
-        name: &str,
-        extras: crate::webhost::Extras,
-        auth: Arc<Auth>,
-        tx: UnboundedSender<Msg>,
-    ) -> Result<Arc<Self>> {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    pub async fn spawn(_: &Spec) -> Result<Arc<Self>> {
+        anyhow::bail!("the web player isn't available on this platform")
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub async fn spawn(spec: &Spec) -> Result<Arc<Self>> {
+        let Spec {
+            url,
+            name,
+            extras,
+            auth,
+            tx,
+        } = spec.clone();
         let exe = std::env::current_exe().context("could not find the irie executable")?;
-        let mut full = url::Url::parse(url).context("invalid player_url")?;
-        full.query_pairs_mut().append_pair("name", name);
+        let mut full = url::Url::parse(&url).context("invalid player_url")?;
+        full.query_pairs_mut().append_pair("name", &name);
         let mut args = vec!["player-host", full.as_str()];
         if !extras.touch_bar {
             args.push("--no-touch-bar");
@@ -64,6 +87,7 @@ impl WebSpeaker {
         let me = Arc::new(Self {
             stdin: Mutex::new(stdin),
             proc: Mutex::new(proc),
+            retired: AtomicBool::new(false),
             tap: tap.clone(),
         });
 
@@ -121,7 +145,7 @@ impl WebSpeaker {
                         if any {
                             continue;
                         }
-                        SpeakerEvent::Error(
+                        SpeakerEvent::Fatal(
                             "this system's web view can't play protected audio, so irie can only control other devices here".into(),
                         )
                     }
@@ -141,7 +165,9 @@ impl WebSpeaker {
                             continue;
                         }
                         last_state = key;
-                        SpeakerEvent::Changed
+                        SpeakerEvent::Changed(
+                            v.get("paused").and_then(Value::as_bool) == Some(false),
+                        )
                     }
                     "touchbar" | "control" => SpeakerEvent::Control(
                         s("action"),
@@ -151,7 +177,13 @@ impl WebSpeaker {
                         log::info!("player diag: {line}");
                         continue;
                     }
-                    "error" => SpeakerEvent::Error(friendly_error(&s("kind"), &s("message"))),
+                    "error" => {
+                        let said = friendly_error(&s("kind"), &s("message"));
+                        match s("kind").as_str() {
+                            "account_error" | "authentication_error" => SpeakerEvent::Fatal(said),
+                            _ => SpeakerEvent::Error(said),
+                        }
+                    }
                     "capture" => match {
                         log::info!("visualizer capture: {v}");
                         s("status")
@@ -185,11 +217,13 @@ impl WebSpeaker {
                     },
                     _ => continue,
                 };
-                if tx.send(Msg::Speaker(ev)).is_err() {
-                    break;
+                if gone(&weak) || tx.send(Msg::Speaker(ev)).is_err() {
+                    return;
                 }
             }
-            let _ = tx.send(Msg::Speaker(SpeakerEvent::Exited));
+            if !gone(&weak) {
+                let _ = tx.send(Msg::Speaker(SpeakerEvent::Exited));
+            }
         });
         Ok(me)
     }
@@ -210,6 +244,11 @@ impl WebSpeaker {
             .await;
     }
 
+    /// Stop listening to it: another one takes over.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+    }
+
     pub async fn shutdown(&self) {
         // Closing stdin tells the host to disconnect and quit.
         let _ = self.stdin.lock().await.shutdown().await;
@@ -219,6 +258,12 @@ impl WebSpeaker {
             .wait_or_kill(std::time::Duration::from_secs(2))
             .await;
     }
+}
+
+fn gone(speaker: &std::sync::Weak<WebSpeaker>) -> bool {
+    speaker
+        .upgrade()
+        .is_none_or(|s| s.retired.load(Ordering::Relaxed))
 }
 
 fn friendly_error(kind: &str, message: &str) -> String {

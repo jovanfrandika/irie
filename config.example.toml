@@ -7,11 +7,13 @@ redirect_uri = "https://irie.frandika.com/callback"   # or leave out for http://
 
 device_name = "irie"     # name shown in Spotify's device lists
 autoconnect = true       # take over playback on start if nothing is playing
-theme = "dark"           # dark, light, halftone-dark, halftone-light, ember, ocean, forest, sakura, auto (T cycles)
+theme = "dark"           # dark, light, halftone-dark, halftone-light, ember, ocean, forest, sakura, auto (T cycles and saves it here)
+visualizer = "spectrum"  # spectrum, mirror, oscilloscope, cats (v cycles and saves it here)
 language = "auto"        # auto (your system's), en, ja (日本語), zh-Hant (繁體中文), zh-Hans (简体中文)
 touch_bar = true         # controls + visualizer on the MacBook Touch Bar
 menu_bar = true          # what's playing, controls and volume in the menu bar (macOS)
 now_playing = true       # Control Center's Now Playing, media keys, AirPods buttons (macOS)
+update_check = true      # look for a newer irie once a day (asks GitHub) and say so
 history = true           # remember played songs in history.jsonl, on this computer only (S saves them as a playlist)
 oauth_port = 8989        # local port irie listens on for the login
 # volume = 80            # irie's own player starts here; saved when you change it

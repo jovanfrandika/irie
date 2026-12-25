@@ -5,6 +5,7 @@ mod auth;
 mod capture;
 mod cats;
 mod cats3d;
+mod clipboard;
 mod config;
 mod explore;
 mod history;
@@ -14,12 +15,14 @@ mod lyrics;
 #[cfg(target_os = "macos")]
 mod macmedia;
 mod oauth;
+mod player;
 mod tap;
 mod theme;
 #[cfg(target_os = "macos")]
 mod touchbar;
 mod transcript;
 mod ui;
+mod update;
 mod visualizer;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod webhost;
@@ -223,23 +226,25 @@ async fn command(cmd: Cmd, api: &Api, cfg: &Config, paths: &config::Paths) -> Re
             }
             None => println!("Nothing playing."),
         },
-        Cmd::Play { query } if query.is_empty() => api.resume(None).await?,
+        Cmd::Play { query } if query.is_empty() => {
+            play_on(paths, async |dev| api.resume(dev).await).await?
+        }
         Cmd::Play { query } => {
             let q = query.join(" ");
             let tracks = api.search_tracks(&q).await?;
             let Some(t) = tracks.first() else {
                 bail!("no tracks found for \"{q}\"")
             };
-            match t
+            let album = t
                 .album
                 .as_ref()
                 .map(|a| a.uri.as_str())
-                .filter(|u| !u.is_empty())
-            {
-                Some(album) => api.play_context(None, album, Some(&t.uri)).await,
-                None => api.play_uris(None, std::slice::from_ref(&t.uri), 0).await,
-            }
-            .map_err(no_device_hint)?;
+                .filter(|u| !u.is_empty());
+            play_on(paths, async |dev| match album {
+                Some(album) => api.play_context(dev, album, Some(&t.uri)).await,
+                None => api.play_uris(dev, std::slice::from_ref(&t.uri), 0).await,
+            })
+            .await?;
             print!("▶ ");
             print_track(t);
         }
@@ -388,6 +393,43 @@ async fn history_cmd(
     Ok(())
 }
 
+/// Play on the active device. When Spotify has none (it forgets an idle one,
+/// or the computer slept), play on the running irie, waiting for its player
+/// if it's just starting again.
+async fn play_on(paths: &Paths, play: impl AsyncFn(Option<&str>) -> Result<()>) -> Result<()> {
+    let mut err = match play(None).await {
+        Err(e) if api::is_status(&e, 404) => e,
+        done => return done,
+    };
+    let file = paths.player_file();
+    // Times in a row that Spotify didn't know this device.
+    let mut unknown = (String::new(), 0);
+    for second in 0..25 {
+        let Some(note) = player::Note::read(&file) else {
+            break;
+        };
+        if let Some(id) = note.device_id {
+            match play(Some(&id)).await {
+                Err(e) if api::is_status(&e, 404) => err = e,
+                done => return done,
+            }
+            if unknown.0 != id {
+                unknown = (id, 0);
+            }
+            unknown.1 += 1;
+            // A new player takes a moment to be known; an old one is gone.
+            if unknown.1 == 4 {
+                player::ask_restart(&file, &unknown.0);
+            }
+        }
+        if second == 1 {
+            eprintln!("Waiting for irie's player…");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err(no_device_hint(err))
+}
+
 fn no_device_hint(e: anyhow::Error) -> anyhow::Error {
     if api::is_status(&e, 404) {
         anyhow::anyhow!(
@@ -411,16 +453,15 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
 
     let mut speaker = None;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    match webplayer::WebSpeaker::spawn(
-        &cfg.player_url,
-        &cfg.device_name,
-        webhost_extras(&cfg),
-        api.auth().clone(),
-        tx.clone(),
-    )
-    .await
-    {
+    let spec = webplayer::Spec {
+        url: cfg.player_url.clone(),
+        name: cfg.device_name.clone(),
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        extras: webhost_extras(&cfg),
+        auth: api.auth().clone(),
+        tx: tx.clone(),
+    };
+    match webplayer::WebSpeaker::spawn(&spec).await {
         Ok(s) => speaker = Some(s),
         Err(e) => {
             eprintln!("warning: {e:#}\nContinuing as a remote control only.");
@@ -434,17 +475,21 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
 
     let mut app = App::new(
         api,
-        speaker.clone(),
+        speaker,
         cfg.device_name.clone(),
         cfg.autoconnect,
         tx.clone(),
     );
-    if speaker.is_none() {
+    if app.speaker.is_none() {
         app.engine_error = Some("engine offline".into());
+    } else {
+        app.keep_player(spec, paths.player_file());
     }
+    app.update_file = cfg.update_check.then(|| paths.update_file());
     app.history_file = cfg.history.then(|| paths.history_file());
     app.explore_file = Some(paths.explore_file());
     app.config_file = Some(paths.config_file());
+    app.viz_mode = cfg.visualizer;
     app.start_volume = cfg.volume.map(|v| v.min(100));
     app.use_lyrics_file(paths.lyrics_file());
     app.startup();
@@ -480,7 +525,8 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     .await;
     ratatui::restore();
 
-    if let Some(s) = speaker {
+    player::Note::remove(&paths.player_file());
+    if let Some(s) = app.speaker.take() {
         s.shutdown().await;
     }
     result
@@ -536,7 +582,44 @@ fn init_logging(paths: &Paths, to_stderr: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_volume;
+    use super::*;
+
+    /// Spotify has no active device: play on the running irie, and ask it to
+    /// start its player again when Spotify doesn't know that one either.
+    #[tokio::test(start_paused = true)]
+    async fn plays_on_the_running_irie() {
+        let gone = || {
+            Err(anyhow::Error::new(api::ApiError {
+                status: 404,
+                message: "No active device found".into(),
+            }))
+        };
+        let dir = std::env::temp_dir().join(format!("irie-play-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            config_dir: dir.clone(),
+            cache_dir: dir.clone(),
+        };
+        let note = paths.player_file();
+        // No irie running: say so at once.
+        assert!(play_on(&paths, async |_| gone()).await.is_err());
+
+        player::Note::write(&note, Some("new"));
+        let ok = async |d: Option<&str>| if d == Some("new") { Ok(()) } else { gone() };
+        play_on(&paths, ok).await.unwrap();
+        assert_eq!(player::restart_asked(&note), None);
+
+        // A dead one: asks for a restart, then plays on the new one.
+        player::Note::write(&note, Some("dead"));
+        let revive = async |d: Option<&str>| {
+            if player::restart_asked(&note).as_deref() == Some("dead") {
+                player::Note::write(&note, Some("new"));
+            }
+            if d == Some("new") { Ok(()) } else { gone() }
+        };
+        play_on(&paths, revive).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_volumes() {

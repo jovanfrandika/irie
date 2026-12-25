@@ -22,6 +22,19 @@ pub enum Lyrics {
     NotFound,
 }
 
+impl Lyrics {
+    /// The words alone, one line each, without times.
+    pub fn text(&self) -> Option<String> {
+        let lines: Vec<&str> = match self {
+            Lyrics::Synced(l) => l.iter().map(|(_, s)| s.trim()).collect(),
+            Lyrics::Plain(l) | Lyrics::Notes(l) => l.iter().map(|s| s.trim_end()).collect(),
+            Lyrics::Instrumental | Lyrics::NotFound => return None,
+        };
+        let text = lines.join("\n").trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Record {
@@ -266,6 +279,15 @@ mod tests {
                 (62_500, "about a thing".into()),
             ]
         );
+    }
+
+    #[test]
+    fn copies_words_without_times() {
+        let l = Lyrics::Synced(parse_lrc(
+            "[00:01.00]one\n[00:02.00]\n[00:03.00]two\n[00:09.00]",
+        ));
+        assert_eq!(l.text().as_deref(), Some("one\n\ntwo"));
+        assert_eq!(Lyrics::Instrumental.text(), None);
     }
 
     #[test]
