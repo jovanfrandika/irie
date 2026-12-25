@@ -8,7 +8,7 @@ use crate::theme::{halftone_cell, th};
 use crate::visualizer::Mode;
 use ratatui::{
     Frame,
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption, CellWidth},
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     symbols::Marker,
@@ -70,6 +70,37 @@ fn popup(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    draw_screen(f, app);
+    repaint_halves(f.buffer_mut(), &mut app.wide);
+}
+
+/// Covering half of a double-width character (Korean, Japanese, Chinese)
+/// makes the terminal blank its other half in the terminal's own background
+/// color. ratatui doesn't notice when that cell was meant to be blank anyway,
+/// so have it painted again.
+fn repaint_halves(buf: &mut Buffer, wide: &mut Vec<(u16, u16, String)>) {
+    for (x, y, symbol) in wide.drain(..) {
+        if buf.cell((x, y)).is_some_and(|c| c.symbol() != symbol)
+            && let Some(half) = buf.cell_mut((x + 1, y))
+        {
+            half.diff_option = CellDiffOption::AlwaysUpdate;
+        }
+    }
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        let mut x = area.left();
+        while x < area.right() {
+            let cell = &buf[(x, y)];
+            let width = cell.cell_width().max(1);
+            if width > 1 {
+                wide.push((x, y, cell.symbol().to_string()));
+            }
+            x += width;
+        }
+    }
+}
+
+fn draw_screen(f: &mut Frame, app: &mut App) {
     f.render_widget(
         Block::new().style(Style::new().bg(th().bg).fg(th().fg)),
         f.area(),
@@ -2060,6 +2091,65 @@ mod tests {
     use crate::app::Msg;
     use ratatui::{Terminal, backend::TestBackend};
     use std::sync::Arc;
+
+    /// A terminal that, like real ones, blanks the other half of a wide
+    /// character in its own background when one half is covered.
+    #[test]
+    fn wide_characters_leave_no_holes() {
+        let area = Rect::new(0, 0, 12, 1);
+        let paper = Color::Rgb(240, 235, 225);
+        let frame = |text: &str| {
+            let mut buf = Buffer::empty(area);
+            let style = Style::new().bg(paper);
+            ratatui::widgets::Widget::render(
+                Paragraph::new(text.to_string()).style(style),
+                area,
+                &mut buf,
+            );
+            buf
+        };
+        let holes = |fix: bool| {
+            // Each column: its background, and where its wide character starts.
+            let mut term = [(Color::Reset, None::<usize>); 12];
+            let mut prev = Buffer::empty(area);
+            let mut wide = vec![];
+            let mut holes = 0;
+            for text in [
+                "  사랑해 널",
+                " 이 느낌",
+                "  a 이대로",
+                "슬픔 이젠",
+                " 안녕",
+                "",
+                "  사랑해 널",
+            ] {
+                let mut next = frame(text);
+                if fix {
+                    repaint_halves(&mut next, &mut wide);
+                }
+                for (x, _, cell) in prev.diff(&next) {
+                    let (x, w) = (x as usize, cell.cell_width() as usize);
+                    for i in x..x + w {
+                        if let Some(start) = term[i].1 {
+                            term[start] = (Color::Reset, None);
+                            term[start + 1] = (Color::Reset, None);
+                        }
+                    }
+                    for t in &mut term[x..x + w] {
+                        *t = (cell.bg, (w == 2).then_some(x));
+                    }
+                }
+                holes += term.iter().filter(|t| t.0 != paper).count();
+                prev = next;
+            }
+            holes
+        };
+        assert!(
+            holes(false) > 0,
+            "ratatui handles this now: drop repaint_halves"
+        );
+        assert_eq!(holes(true), 0);
+    }
 
     #[tokio::test]
     async fn says_when_a_newer_irie_is_out() {

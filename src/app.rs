@@ -382,6 +382,8 @@ pub struct App {
     /// The "find lyrics" popup (`F`).
     pub picker: Option<LyricsPicker>,
     pub playlist_picker: Option<PlaylistPicker>,
+    /// Where the last frame had double-width characters.
+    pub wide: Vec<(u16, u16, String)>,
     /// Whether songs are in Liked Songs, as far as irie has asked.
     pub liked: std::collections::HashMap<String, bool>,
     liked_asked: Option<String>,
@@ -693,6 +695,7 @@ impl App {
             lyrics_file: None,
             picker: None,
             playlist_picker: None,
+            wide: vec![],
             liked: Default::default(),
             liked_asked: None,
             lyrics_failed: None,
