@@ -70,7 +70,12 @@ terminal.
 - **Browse**: open any artist (popular tracks, albums and singles), album or
   playlist as a page, jump from any track to its artist (`A`) or album (`B`),
   and go back with `esc`.
-- **Queue**: see what's up next and add tracks from anywhere with `a`.
+- **Queue**: see what's up next and add tracks from anywhere with `a`. `x`
+  removes a song and `K` `J` move yours up and down. Your songs wait in irie
+  and go to Spotify just before they play, so keep irie open; quitting passes
+  the rest on to Spotify's queue.
+- **Save songs**: `*` adds a song to Liked Songs (or removes it), `m` adds it
+  to one of your playlists or a new one, and `C` creates a playlist.
 - **Profile**: your account, library counts, top artists and top tracks
   (4 weeks / 6 months / all time) and recently played.
 - **Themes**: eight fixed ones, and `auto`, which follows the cover art and
@@ -168,6 +173,11 @@ irie logout
 | `j` `k` `↑` `↓` `g` `G` | move in lists |
 | `enter` | play / open |
 | `a` | add to queue |
+| `*` | add the song to Liked Songs, or remove it |
+| `m` | add the song to a playlist, or to a new one |
+| `C` | create a playlist |
+| `x` | (Queue) remove the song |
+| `K` / `J` | (Queue) move the song up / down |
 | `A` / `B` | go to the track's artist / album |
 | `P` | play the whole page (album, artist, playlist), or continue an audiobook |
 | `S` | save songs you played as a playlist |

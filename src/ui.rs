@@ -153,6 +153,10 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
         draw_save_form(f, app, form);
     }
 
+    if let Some(p) = &mut app.playlist_picker {
+        draw_playlist_picker(f, p);
+    }
+
     if let Some(p) = &mut app.picker {
         draw_picker(f, p);
     }
@@ -163,6 +167,55 @@ fn draw_overlays(f: &mut Frame, app: &mut App) {
 }
 
 /// Search LRCLIB and pick the lyrics a song should always use.
+fn draw_playlist_picker(f: &mut Frame, p: &mut crate::app::PlaylistPicker) {
+    if let Some(name) = &p.name {
+        let area = popup(f.area(), 60, 4);
+        f.render_widget(Clear, area);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(format!(" {}: ", tr("Name")), Style::new().fg(th().accent)),
+                Span::styled(format!("{name}▏"), Style::new().fg(th().strong)),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    " {}",
+                    tr(if p.busy {
+                        "Saving…"
+                    } else {
+                        "Only you can see it"
+                    })
+                ),
+                Style::new().fg(th().dim),
+            )),
+        ];
+        let title = tr("New playlist · enter to create · esc");
+        return f.render_widget(Paragraph::new(lines).block(block(title)), area);
+    }
+    let area = popup(f.area(), 60, p.lists.len() as u16 + 3);
+    f.render_widget(Clear, area);
+    let new = Row::new([Cell::from(tr("New playlist…")).style(Style::new().fg(th().accent))]);
+    let rows = std::iter::once(new).chain(p.lists.iter().map(|l| {
+        Row::new(vec![
+            Cell::from(l.name.clone()),
+            Cell::from(l.total().to_string()).style(Style::new().fg(th().dim)),
+        ])
+    }));
+    let song = p
+        .track
+        .as_ref()
+        .map(|t| t.name.as_str())
+        .unwrap_or_default();
+    let title = if p.busy {
+        tr("Saving…").to_string()
+    } else {
+        trf("Add {} to · enter · esc", &[&song])
+    };
+    let t = Table::new(rows, [Constraint::Min(10), Constraint::Length(6)])
+        .block(block(title))
+        .row_highlight_style(highlight());
+    f.render_stateful_widget(t, area, &mut p.state);
+}
+
 fn draw_picker(f: &mut Frame, p: &mut crate::app::LyricsPicker) {
     let area = popup(f.area(), 100, 22);
     f.render_widget(Clear, area);
@@ -1497,10 +1550,8 @@ fn draw_search(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
     let [now, rest] = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
-    let (cur, list) = match &app.queue {
-        Some(q) => (q.currently_playing.clone(), q.queue.clone()),
-        None => (None, vec![]),
-    };
+    let cur = app.queue.as_ref().and_then(|q| q.currently_playing.clone());
+    let (mine, list) = (app.up_next.mine.clone(), app.spotify_next());
     let now_line = match &cur {
         Some(t) => Line::from(vec![
             Span::styled(" ♪ ", Style::new().fg(th().accent)),
@@ -1513,10 +1564,27 @@ fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
         )),
     };
     f.render_widget(Paragraph::new(now_line).block(block(tr("Now"))), now);
-    let t = track_table(&list, None, trf("Up next ({})", &[&list.len()]));
-    let mut st: TableState = app.queue_state;
-    f.render_stateful_widget(t, rest, &mut st);
-    app.queue_state = st;
+    // Your songs, then Spotify's; one selection runs through both.
+    let at = app.queue_state.selected();
+    let mine_h = match mine.len() as u16 {
+        0 => 0,
+        n => (n + 3).min(rest.height / 2),
+    };
+    let [top, bottom] =
+        Layout::vertical([Constraint::Length(mine_h), Constraint::Min(3)]).areas(rest);
+    if !mine.is_empty() {
+        let t = track_table(&mine, None, trf("Your queue ({})", &[&mine.len()]));
+        let mut st = TableState::default().with_selected(at.filter(|i| *i < mine.len()));
+        f.render_stateful_widget(t, top, &mut st);
+    }
+    let title = if mine.is_empty() {
+        trf("Up next ({})", &[&list.len()])
+    } else {
+        trf("Then, from Spotify ({})", &[&list.len()])
+    };
+    let t = track_table(&list, None, title);
+    let mut st = TableState::default().with_selected(at.and_then(|i| i.checked_sub(mine.len())));
+    f.render_stateful_widget(t, bottom, &mut st);
 }
 
 fn draw_profile(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1695,6 +1763,9 @@ fn draw_player(f: &mut Frame, app: &App, area: Rect) {
                 t.name.clone(),
                 Style::new().fg(th().strong).bold(),
             ));
+            if app.liked.get(&t.uri) == Some(&true) {
+                left.push(Span::styled(" ♥", Style::new().fg(th().red)));
+            }
             left.push(Span::styled(
                 format!("  {}", t.artist_line()),
                 Style::new().fg(th().muted),
@@ -1896,7 +1967,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("a", "queue"),
             ("A/B", "artist/album"),
         ],
-        Tab::Queue => &[("enter", "skip to"), ("R", "refresh")],
+        Tab::Queue => &[
+            ("enter", "skip to"),
+            ("x", "remove"),
+            ("K/J", "move up/down"),
+            ("R", "refresh"),
+        ],
         Tab::Profile => &[
             ("←/→", "switch list"),
             ("enter", "play/open"),
@@ -1942,7 +2018,12 @@ fn draw_help(f: &mut Frame) {
         ("j k ↑ ↓ g G", "move"),
         ("enter", "play / open"),
         ("a", "add to queue"),
+        ("*", "add to Liked Songs, or remove"),
+        ("m", "add to a playlist"),
+        ("C", "create a playlist"),
         ("← → h l", "switch list (Profile)"),
+        ("x", "remove from the queue (Queue)"),
+        ("K / J", "move up / down (Queue)"),
         ("A / B", "go to artist / album"),
         ("P", "play the whole page"),
         ("esc", "back"),

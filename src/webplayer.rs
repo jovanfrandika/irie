@@ -27,8 +27,8 @@ pub struct WebSpeaker {
 pub enum SpeakerEvent {
     Ready(String),
     NotReady,
-    /// Another track, or paused or started (true: it's playing).
-    Changed(bool),
+    /// Another track, or paused or started: whether it's playing, and what.
+    Changed(bool, String),
     Error(String),
     /// An error that starting the player again won't fix.
     Fatal(String),
@@ -167,6 +167,7 @@ impl WebSpeaker {
                         last_state = key;
                         SpeakerEvent::Changed(
                             v.get("paused").and_then(Value::as_bool) == Some(false),
+                            s("uri"),
                         )
                     }
                     "touchbar" | "control" => SpeakerEvent::Control(

@@ -16,6 +16,7 @@ mod lyrics;
 mod macmedia;
 mod oauth;
 mod player;
+mod queue;
 mod tap;
 mod theme;
 #[cfg(target_os = "macos")]
@@ -524,6 +525,7 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
     }
     .await;
     ratatui::restore();
+    app.hand_over_rest().await;
 
     player::Note::remove(&paths.player_file());
     if let Some(s) = app.speaker.take() {

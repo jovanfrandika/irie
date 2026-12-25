@@ -949,6 +949,205 @@ static STRINGS: &[(&str, [&str; 3])] = &[
         ["プレイリストを再生", "播放播放清單", "播放歌单"],
     ),
     ("type", ["入力", "輸入", "输入"]),
+    (
+        "Getting the next song ready…",
+        ["次の曲を準備中…", "正在準備下一首…", "正在准备下一首…"],
+    ),
+    (
+        "♥ Added to Liked Songs",
+        [
+            "♥ お気に入りの曲に追加しました",
+            "♥ 已加入已按讚的歌曲",
+            "♥ 已添加到已点赞的歌曲",
+        ],
+    ),
+    (
+        "Removed from Liked Songs; * adds it back",
+        [
+            "お気に入りの曲から削除しました。* で元に戻せます",
+            "已從已按讚的歌曲移除；按 * 可加回",
+            "已从已点赞的歌曲移除；按 * 可加回",
+        ],
+    ),
+    (
+        "Spotify can't save this one",
+        [
+            "これは Spotify に保存できません",
+            "Spotify 無法儲存這個項目",
+            "Spotify 无法保存这个项目",
+        ],
+    ),
+    (
+        "Select or play a song first",
+        [
+            "先に曲を選ぶか再生してください",
+            "請先選擇或播放一首歌",
+            "请先选择或播放一首歌",
+        ],
+    ),
+    (
+        "{} is already in \"{}\"",
+        [
+            "{} はすでに「{}」に入っています",
+            "{} 已在「{}」中",
+            "{} 已在“{}”中",
+        ],
+    ),
+    (
+        "You already have a playlist called \"{}\"",
+        [
+            "「{}」というプレイリストはすでにあります",
+            "你已有名為「{}」的播放清單",
+            "你已有名为“{}”的歌单",
+        ],
+    ),
+    (
+        "Created \"{}\"",
+        ["「{}」を作成しました", "已建立「{}」", "已创建“{}”"],
+    ),
+    (
+        "Created \"{}\", but couldn't add the song: {}",
+        [
+            "「{}」を作成しましたが、曲を追加できませんでした: {}",
+            "已建立「{}」，但無法加入歌曲：{}",
+            "已创建“{}”，但无法添加歌曲：{}",
+        ],
+    ),
+    ("Name", ["名前", "名稱", "名称"]),
+    (
+        "Only you can see it",
+        ["自分だけに表示されます", "只有你看得到", "只有你能看到"],
+    ),
+    (
+        "New playlist · enter to create · esc",
+        [
+            "新しいプレイリスト · enter で作成 · esc",
+            "新播放清單 · enter 建立 · esc",
+            "新歌单 · enter 创建 · esc",
+        ],
+    ),
+    (
+        "New playlist…",
+        ["新しいプレイリスト…", "新播放清單…", "新歌单…"],
+    ),
+    (
+        "Add {} to · enter · esc",
+        [
+            "{} の追加先 · enter · esc",
+            "將 {} 加入 · enter · esc",
+            "将 {} 添加到 · enter · esc",
+        ],
+    ),
+    (
+        "add to Liked Songs, or remove",
+        [
+            "お気に入りの曲に追加 / 削除",
+            "加入或移出已按讚的歌曲",
+            "加入或移出已点赞的歌曲",
+        ],
+    ),
+    (
+        "add to a playlist",
+        ["プレイリストに追加", "加入播放清單", "添加到歌单"],
+    ),
+    (
+        "create a playlist",
+        ["プレイリストを作成", "建立播放清單", "创建歌单"],
+    ),
+    ("remove", ["削除", "移除", "移除"]),
+    ("move up/down", ["上下に移動", "上移/下移", "上移/下移"]),
+    (
+        "remove from the queue (Queue)",
+        [
+            "キューから削除（キュー）",
+            "從待播清單移除（待播清單）",
+            "从播放队列移除（播放队列）",
+        ],
+    ),
+    (
+        "move up / down (Queue)",
+        [
+            "上 / 下に移動（キュー）",
+            "上移 / 下移（待播清單）",
+            "上移 / 下移（播放队列）",
+        ],
+    ),
+    (
+        "Your queue ({})",
+        [
+            "あなたのキュー（{}）",
+            "你的待播清單（{}）",
+            "你的播放队列（{}）",
+        ],
+    ),
+    (
+        "Then, from Spotify ({})",
+        [
+            "その後、Spotify から（{}）",
+            "接著由 Spotify 播放（{}）",
+            "接着由 Spotify 播放（{}）",
+        ],
+    ),
+    (
+        "Removed {}",
+        ["{} を削除しました", "已移除 {}", "已移除 {}"],
+    ),
+    (
+        "Removed {}: irie skips it when it comes up",
+        [
+            "{} を削除しました。順番が来たら irie がスキップします",
+            "已移除 {}：輪到時 irie 會跳過",
+            "已移除 {}：轮到时 irie 会跳过",
+        ],
+    ),
+    (
+        "{} is now in your queue",
+        [
+            "{} をあなたのキューに移しました",
+            "{} 已移到你的待播清單",
+            "{} 已移到你的播放队列",
+        ],
+    ),
+    (
+        "Spotify keeps this order; K moves a song to your queue",
+        [
+            "この順番は Spotify が決めています。K であなたのキューに移せます",
+            "這個順序由 Spotify 決定；按 K 可移到你的待播清單",
+            "此顺序由 Spotify 决定；按 K 可移到你的播放队列",
+        ],
+    ),
+    (
+        "Spotify didn't change repeat for this song",
+        [
+            "Spotify がこの曲のリピートを変更しませんでした",
+            "Spotify 沒有變更這首歌的重複播放",
+            "Spotify 没有更改这首歌的循环播放",
+        ],
+    ),
+    (
+        "Spotify didn't change shuffle for this song",
+        [
+            "Spotify がこの曲のシャッフルを変更しませんでした",
+            "Spotify 沒有變更這首歌的隨機播放",
+            "Spotify 没有更改这首歌的随机播放",
+        ],
+    ),
+    (
+        "Spotify doesn't allow repeat for what's playing now",
+        [
+            "再生中の曲では Spotify がリピートを許可していません",
+            "Spotify 不允許目前播放的內容重複播放",
+            "Spotify 不允许当前播放的内容循环播放",
+        ],
+    ),
+    (
+        "Spotify doesn't allow shuffle for what's playing now",
+        [
+            "再生中の曲では Spotify がシャッフルを許可していません",
+            "Spotify 不允許目前播放的內容隨機播放",
+            "Spotify 不允许当前播放的内容随机播放",
+        ],
+    ),
     ("skip to", ["ここまでスキップ", "跳到這首", "跳到这首"]),
     ("switch list", ["リスト切り替え", "切換清單", "切换列表"]),
     ("time range", ["期間", "時間範圍", "时间范围"]),

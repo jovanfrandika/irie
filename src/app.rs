@@ -194,7 +194,9 @@ impl SaveForm {
 }
 
 pub enum Msg {
-    /// A volume request finished; `Some` says why it failed.
+    /// A repeat, shuffle or volume request finished; `Some` says why it failed.
+    RepeatSent(Option<String>),
+    ShuffleSent(Option<String>),
     VolumeSent(Option<String>),
     /// A seek finished; `Some` says why it failed.
     SeekSent(Option<String>),
@@ -223,7 +225,12 @@ pub enum Msg {
     },
     Devices(Vec<Device>),
     RefreshSoon,
-    Queued,
+    /// Whether a song is in Liked Songs; true if the user just changed it.
+    Liked(String, bool, bool),
+    /// A playlist was created or added to, or why it wasn't.
+    PlaylistDone(std::result::Result<String, String>),
+    /// A song from irie's list went to Spotify, or why it didn't.
+    HandedOver(std::result::Result<(), (Box<Track>, String)>),
     Lyrics {
         uri: String,
         /// The pick it was looked up with, if any.
@@ -312,12 +319,19 @@ pub struct App {
 
     pub queue: Option<Queue>,
     pub queue_state: TableState,
+    pub up_next: crate::queue::UpNext,
+    /// The song that came up last.
+    last_up: String,
+    /// Waiting for Spotify to line up a song to skip to.
+    switching: bool,
 
     pub devices: Option<(Vec<Device>, TableState)>,
     pub save_form: Option<SaveForm>,
     /// Digits typed so far for an exact volume (`V`).
     pub volume_input: Option<String>,
-    volume: VolumeControl,
+    volume: Choice<u8>,
+    repeat: Choice<&'static str>,
+    shuffle: Choice<bool>,
     /// The last frame of 3D cats, and when it was drawn.
     pub cats_cache: std::cell::RefCell<Option<(u64, ratatui::buffer::Buffer)>>,
     /// Where to save the volume of irie's own player, and what to start it at.
@@ -367,10 +381,35 @@ pub struct App {
     lyrics_file: Option<std::path::PathBuf>,
     /// The "find lyrics" popup (`F`).
     pub picker: Option<LyricsPicker>,
+    pub playlist_picker: Option<PlaylistPicker>,
+    /// Whether songs are in Liked Songs, as far as irie has asked.
+    pub liked: std::collections::HashMap<String, bool>,
+    liked_asked: Option<String>,
     /// Last track whose lookup failed (not retried until it changes or L).
     lyrics_failed: Option<String>,
     /// Lyrics per track URI; `None` while loading or after a failed lookup.
     pub lyrics: std::collections::HashMap<String, Option<crate::lyrics::Lyrics>>,
+}
+
+/// The "add to a playlist" popup (`m`), also used to create one (`C`).
+pub struct PlaylistPicker {
+    /// The song to add; `None` just creates a playlist.
+    pub track: Option<Track>,
+    /// Playlists that take songs from the user.
+    pub lists: Vec<Playlist>,
+    /// Row 0 is "New playlist…".
+    pub state: TableState,
+    /// Typing the new playlist's name.
+    pub name: Option<String>,
+    pub busy: bool,
+}
+
+/// Songs and episodes can be saved; chapters and local files can't.
+fn can_save(t: &Track) -> bool {
+    !t.is_chapter()
+        && ["spotify:track:", "spotify:episode:"]
+            .iter()
+            .any(|p| t.uri.starts_with(p))
 }
 
 /// Searching LRCLIB for the right lyrics for a song.
@@ -428,36 +467,77 @@ impl SeekControl {
     }
 }
 
-/// The volume the user last chose, and whether Spotify has been told.
-#[derive(Default)]
-struct VolumeControl {
+/// What the user last chose for something Spotify keeps (volume, repeat,
+/// shuffle), and whether Spotify has been told.
+struct Choice<T> {
+    /// For the volume: whose.
     device: Option<String>,
-    chosen: Option<(u8, Instant)>,
-    sending: Option<u8>,
+    chosen: Option<(T, Instant)>,
+    sending: Option<T>,
 }
 
-impl VolumeControl {
+enum Settled<T> {
+    /// Nothing chosen, or Spotify agrees.
+    Done,
+    /// Show the choice meanwhile.
+    Waiting(T),
+    /// Spotify said yes and didn't do it.
+    Ignored,
+}
+
+impl<T> Default for Choice<T> {
+    fn default() -> Self {
+        Self {
+            device: None,
+            chosen: None,
+            sending: None,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> Choice<T> {
     const HOLD: Duration = Duration::from_secs(4);
 
     /// Returns true if a request should start now.
-    fn choose(&mut self, v: u8) -> bool {
+    fn choose(&mut self, v: T) -> bool {
         self.chosen = Some((v, Instant::now()));
         self.sending.is_none()
     }
 
-    fn start(&mut self) -> Option<u8> {
+    fn start(&mut self) -> Option<T> {
         self.sending = self.chosen.map(|(v, _)| v);
         self.sending
     }
 
-    /// Returns true if the volume changed again while sending.
+    /// Returns true if it changed again while sending.
     fn finish(&mut self) -> bool {
         let sent = self.sending.take();
         self.chosen.is_some_and(|(v, _)| Some(v) != sent)
     }
 
+    /// Whether Spotify's report agrees with the choice yet. Its own player
+    /// can take 15 seconds to change repeat or shuffle.
+    fn settle(&mut self, reported: T) -> Settled<T> {
+        let Some((v, at)) = self.chosen else {
+            return Settled::Done;
+        };
+        // The report may be older than the request.
+        if self.sending.is_some() || at.elapsed() < Self::HOLD {
+            return Settled::Waiting(v);
+        }
+        if v != reported && at.elapsed() < Duration::from_secs(20) {
+            return Settled::Waiting(v);
+        }
+        self.chosen = None;
+        if v == reported {
+            Settled::Done
+        } else {
+            Settled::Ignored
+        }
+    }
+
     /// The value to show instead of what Spotify reports, if still fresh.
-    fn held(&self) -> Option<u8> {
+    fn held(&self) -> Option<T> {
         self.chosen
             .filter(|(_, at)| self.sending.is_some() || at.elapsed() < Self::HOLD)
             .map(|(v, _)| v)
@@ -573,10 +653,15 @@ impl App {
             searching: false,
             queue: None,
             queue_state: TableState::default(),
+            up_next: Default::default(),
+            last_up: String::new(),
+            switching: false,
             devices: None,
             save_form: None,
             volume_input: None,
-            volume: VolumeControl::default(),
+            volume: Choice::default(),
+            repeat: Choice::default(),
+            shuffle: Choice::default(),
             cats_cache: Default::default(),
             config_file: None,
             start_volume: None,
@@ -607,6 +692,9 @@ impl App {
             lyrics_bindings: Default::default(),
             lyrics_file: None,
             picker: None,
+            playlist_picker: None,
+            liked: Default::default(),
+            liked_asked: None,
             lyrics_failed: None,
             lyrics: Default::default(),
         }
@@ -757,7 +845,12 @@ impl App {
         // A local player (web or librespot) pushes changes as they happen,
         // so polling is only a safety net there.
         let pushes = self.is_local() && self.speaker.is_some();
-        let every = if playing && !pushes { 5 } else { 30 };
+        let waiting = self.repeat.chosen.is_some() || self.shuffle.chosen.is_some();
+        let every = match (waiting, playing && !pushes) {
+            (true, _) => 3,
+            (_, true) => 5,
+            _ => 30,
+        };
         if self.last_poll.elapsed() >= Duration::from_secs(every) {
             self.last_poll = Instant::now();
             self.refresh_playback();
@@ -1252,6 +1345,20 @@ impl App {
     }
 
     fn skip(&mut self, forward: bool) {
+        if forward {
+            if self.switching {
+                return self.info(tr("Getting the next song ready…"));
+            }
+            let now = self.playback.as_ref().and_then(|p| p.item.as_ref());
+            let uri = now.map(|t| t.uri.clone()).unwrap_or_default();
+            if let Some(t) = self.up_next.take(&uri) {
+                return self.hand_over(t, true);
+            }
+        }
+        self.skip_in_spotify(forward);
+    }
+
+    fn skip_in_spotify(&mut self, forward: bool) {
         if self.speaker_cmd(
             if forward { "next" } else { "prev" },
             serde_json::Value::Null,
@@ -1555,7 +1662,7 @@ impl App {
 
     fn on_volume_sent(&mut self, error: Option<String>) {
         if let Some(e) = error {
-            self.volume = VolumeControl::default();
+            self.volume = Choice::default();
             self.error(e);
             return self.refresh_playback();
         }
@@ -1584,30 +1691,121 @@ impl App {
         }
     }
 
-    fn toggle_shuffle(&mut self) {
+    /// The same for repeat and shuffle.
+    fn keep_chosen_modes(&mut self) {
         let Some(pb) = &mut self.playback else { return };
+        let reported = match pb.repeat_state.as_str() {
+            "context" => "context",
+            "track" => "track",
+            _ => "off",
+        };
+        let mut ignored = None;
+        match self.repeat.settle(reported) {
+            Settled::Waiting(r) => pb.repeat_state = r.into(),
+            Settled::Ignored => ignored = Some("Spotify didn't change repeat for this song"),
+            Settled::Done => {}
+        }
+        match self.shuffle.settle(pb.shuffle_state) {
+            Settled::Waiting(on) => pb.shuffle_state = on,
+            Settled::Ignored => ignored = Some("Spotify didn't change shuffle for this song"),
+            Settled::Done => {}
+        }
+        if let Some(why) = ignored {
+            self.error(tr(why));
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        let Some(pb) = &mut self.playback else {
+            return self.error(tr("No active device; play something first"));
+        };
+        if pb.disallows("toggling_shuffle") {
+            return self.error(tr("Spotify doesn't allow shuffle for what's playing now"));
+        }
         pb.shuffle_state = !pb.shuffle_state;
         let on = pb.shuffle_state;
         self.info(tr(if on { "Shuffle on" } else { "Shuffle off" }));
+        if self.shuffle.choose(on) {
+            self.send_shuffle();
+        }
+    }
+
+    fn send_shuffle(&mut self) {
+        let Some(on) = self.shuffle.start() else {
+            return;
+        };
         let api = self.api.clone();
-        self.command("shuffle", async move { api.shuffle(on).await });
+        self.spawn(async move {
+            let error = api.shuffle(on).await.err();
+            Ok(Msg::ShuffleSent(error.map(|e| format!("shuffle: {e:#}"))))
+        });
+    }
+
+    fn on_shuffle_sent(&mut self, error: Option<String>) {
+        if self.shuffle.finish() && error.is_none() {
+            return self.send_shuffle();
+        }
+        if let Some(e) = error {
+            self.shuffle = Choice::default();
+            self.error(e);
+        }
+        self.refresh_shortly();
     }
 
     fn cycle_repeat(&mut self) {
-        let Some(pb) = &mut self.playback else { return };
-        let next = match pb.repeat_state.as_str() {
-            "off" => "context",
-            "context" => "track",
-            _ => "off",
+        let Some(pb) = &mut self.playback else {
+            return self.error(tr("No active device; play something first"));
         };
+        let next = match pb.repeat_state.as_str() {
+            "context" => "track",
+            "track" => "off",
+            _ => "context",
+        };
+        let action = match next {
+            "track" => "toggling_repeat_track",
+            _ => "toggling_repeat_context",
+        };
+        if pb.disallows(action) {
+            return self.error(tr("Spotify doesn't allow repeat for what's playing now"));
+        }
         pb.repeat_state = next.to_string();
         self.info(trf("Repeat: {}", &[&tr(next)]));
+        if self.repeat.choose(next) {
+            self.send_repeat();
+        }
+    }
+
+    fn send_repeat(&mut self) {
+        let Some(mode) = self.repeat.start() else {
+            return;
+        };
         let api = self.api.clone();
-        self.command("repeat", async move { api.repeat(next).await });
+        self.spawn(async move {
+            let error = api.repeat(mode).await.err();
+            Ok(Msg::RepeatSent(error.map(|e| format!("repeat: {e:#}"))))
+        });
+    }
+
+    fn on_repeat_sent(&mut self, error: Option<String>) {
+        if self.repeat.finish() && error.is_none() {
+            return self.send_repeat();
+        }
+        if let Some(e) = error {
+            // Show how it really is again.
+            self.repeat = Choice::default();
+            self.error(e);
+        }
+        self.refresh_shortly();
+    }
+
+    /// Ask for the playback state once Spotify has had a moment.
+    fn refresh_shortly(&self) {
+        self.command("refresh", async { Ok(()) });
     }
 
     fn play_tracks(&mut self, ctx: PlayCtx, tracks: &[Track], idx: usize) {
         let Some(track) = tracks.get(idx) else { return };
+        self.up_next.wanted(&track.uri);
         let dev = self.target_device();
         let api = self.api.clone();
         self.info(trf("Playing {}", &[&track.name]));
@@ -1628,6 +1826,7 @@ impl App {
     }
 
     fn play_track_in_album(&mut self, t: &Track) {
+        self.up_next.wanted(&t.uri);
         let dev = self.target_device();
         let api = self.api.clone();
         let uri = t.uri.clone();
@@ -1655,14 +1854,337 @@ impl App {
     }
 
     fn enqueue(&mut self, t: &Track) {
-        let api = self.api.clone();
-        let uri = t.uri.clone();
-        let tx = self.tx.clone();
+        self.up_next.mine.push(t.clone());
         self.info(trf("Queued {}", &[&t.name]));
+    }
+
+    /// Give Spotify a song from irie's list, to play next; then skip to it
+    /// if `skip`.
+    fn hand_over(&mut self, t: Track, skip: bool) {
+        self.switching |= skip;
+        let (api, tx) = (self.api.clone(), self.tx.clone());
         self.spawn(async move {
-            api.add_to_queue(&uri, None).await?;
-            let _ = tx.send(Msg::RefreshSoon);
-            Ok(Msg::Queued)
+            if let Err(e) = api.add_to_queue(&t.uri, None).await {
+                return Ok(Msg::HandedOver(Err((Box::new(t), format!("queue: {e:#}")))));
+            }
+            if skip {
+                // Skipping before Spotify has it lined up plays another song.
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    let q = api.queue().await.unwrap_or_default();
+                    if q.queue.first().is_some_and(|n| n.uri == t.uri) {
+                        break;
+                    }
+                }
+                if let Err(e) = api.next().await {
+                    let _ = tx.send(Msg::Error(format!("next: {e:#}")));
+                }
+            }
+            Ok(Msg::HandedOver(Ok(())))
+        });
+    }
+
+    /// Another song started: skip it if it was removed from the queue.
+    fn song_came_up(&mut self, uri: String) {
+        if uri.is_empty() || uri == self.last_up {
+            return;
+        }
+        self.last_up = uri;
+        if self.up_next.came_up(&self.last_up) {
+            self.skip(true);
+        }
+    }
+
+    /// When the current song is about to end, hand over the next one.
+    fn feed_queue(&mut self) {
+        let Some(pb) = self.playback.as_ref().filter(|p| p.is_playing) else {
+            return;
+        };
+        let Some(t) = pb.item.as_ref().filter(|t| t.duration_ms > 0) else {
+            return;
+        };
+        if pb.repeat_state == "track" {
+            return;
+        }
+        let left = t.duration_ms.saturating_sub(self.progress_ms());
+        if let Some(next) = self.up_next.due(&t.uri, left) {
+            self.hand_over(next, false);
+        }
+    }
+
+    /// Quitting: the songs still in irie's list go to Spotify's queue.
+    pub async fn hand_over_rest(&mut self) {
+        let songs = std::mem::take(&mut self.up_next.mine);
+        let all = async {
+            for t in &songs {
+                self.api.add_to_queue(&t.uri, None).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        match tokio::time::timeout(Duration::from_secs(8), all).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("irie: couldn't pass your queue on to Spotify: {e:#}"),
+            Err(_) => eprintln!("irie: couldn't pass all of your queue on to Spotify in time"),
+        }
+    }
+
+    /// Spotify's upcoming songs, without the removed ones.
+    pub fn spotify_next(&self) -> Vec<Track> {
+        self.queue
+            .as_ref()
+            .map(|q| self.up_next.theirs(&q.queue))
+            .unwrap_or_default()
+    }
+
+    fn queue_len(&self) -> usize {
+        self.up_next.mine.len() + self.spotify_next().len()
+    }
+
+    /// The Queue tab's own keys: remove, move and jump.
+    fn on_queue_key(&mut self, code: KeyCode) -> bool {
+        let i = self.queue_state.selected().unwrap_or(0);
+        let mine = self.up_next.mine.len();
+        match code {
+            KeyCode::Char('x') | KeyCode::Delete if i < mine => {
+                let t = self.up_next.mine.remove(i);
+                self.info(trf("Removed {}", &[&t.name]));
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(t) = self.spotify_next().get(i - mine) {
+                    self.up_next.skip_later(&t.uri);
+                    self.info(trf(
+                        "Removed {}: irie skips it when it comes up",
+                        &[&t.name],
+                    ));
+                }
+            }
+            KeyCode::Char('J') if i < mine => {
+                let to = self.up_next.shift(i, true);
+                self.queue_state.select(Some(to));
+            }
+            KeyCode::Char('K') if i < mine => {
+                let to = self.up_next.shift(i, false);
+                self.queue_state.select(Some(to));
+            }
+            KeyCode::Char('K') => {
+                // Out of Spotify's order and into yours.
+                if let Some(t) = self.spotify_next().get(i - mine).cloned() {
+                    self.up_next.skip_later(&t.uri);
+                    self.info(trf("{} is now in your queue", &[&t.name]));
+                    self.up_next.mine.push(t);
+                    self.queue_state.select(Some(mine));
+                }
+            }
+            KeyCode::Char('J') => {
+                self.info(tr("Spotify keeps this order; K moves a song to your queue"))
+            }
+            KeyCode::Char('R') => self.load_queue(),
+            KeyCode::Enter if self.switching => {
+                self.info(tr("Getting the next song ready…"));
+            }
+            KeyCode::Enter if i < mine => {
+                if let Some(t) = self.up_next.pull(i) {
+                    self.info(trf("Playing {}", &[&t.name]));
+                    self.hand_over(t, true);
+                }
+            }
+            KeyCode::Enter => {
+                // Spotify can't jump inside the queue; skip forward instead.
+                for _ in 0..=(i - mine).min(20) {
+                    self.skip_in_spotify(true);
+                }
+            }
+            _ => return false,
+        }
+        let len = self.queue_len();
+        sel(&mut self.queue_state, len, 0);
+        true
+    }
+
+    /// Whether the current song is liked: one question a song.
+    fn load_liked(&mut self) {
+        let now = self.playback.as_ref().and_then(|p| p.item.as_ref());
+        let Some(uri) = now.filter(|t| can_save(t)).map(|t| t.uri.clone()) else {
+            return;
+        };
+        if self.liked.contains_key(&uri) || self.liked_asked.as_ref() == Some(&uri) {
+            return;
+        }
+        self.liked_asked = Some(uri.clone());
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            match api.is_liked(&uri).await {
+                Ok(on) => {
+                    let _ = tx.send(Msg::Liked(uri, on, false));
+                }
+                Err(e) => log::warn!("liked: {e:#}"),
+            }
+        });
+    }
+
+    /// The selected song, or else the one that's playing.
+    fn chosen_track(&mut self) -> Option<Track> {
+        let t = self
+            .focused_track()
+            .or_else(|| self.playback.as_ref().and_then(|p| p.item.clone()));
+        match t {
+            Some(t) if can_save(&t) => Some(t),
+            Some(_) => {
+                self.error(tr("Spotify can't save this one"));
+                None
+            }
+            None => {
+                self.error(tr("Select or play a song first"));
+                None
+            }
+        }
+    }
+
+    /// Add the song to Liked Songs, or take it out.
+    fn toggle_liked(&mut self) {
+        let Some(t) = self.chosen_track() else { return };
+        let api = self.api.clone();
+        self.spawn(async move {
+            // Ask first: it may have changed in another app.
+            let on = !api.is_liked(&t.uri).await?;
+            api.set_liked(&t.uri, on).await?;
+            Ok(Msg::Liked(t.uri, on, true))
+        });
+    }
+
+    fn open_playlist_picker(&mut self) {
+        let Some(track) = self.chosen_track() else {
+            return;
+        };
+        let me = self.me.as_ref().map(|m| m.id.clone());
+        let lists = self
+            .library
+            .iter()
+            .filter_map(|i| match i {
+                Item::Playlist(p) => Some(p.clone()),
+                _ => None,
+            })
+            .filter(|p| {
+                p.collaborative || me.is_none() || p.owner.as_ref().map(|o| &o.id) == me.as_ref()
+            })
+            .collect::<Vec<_>>();
+        let first = usize::from(!lists.is_empty());
+        self.playlist_picker = Some(PlaylistPicker {
+            track: Some(track),
+            lists,
+            state: TableState::default().with_selected(Some(first)),
+            name: None,
+            busy: false,
+        });
+    }
+
+    fn open_new_playlist(&mut self) {
+        self.playlist_picker = Some(PlaylistPicker {
+            track: None,
+            lists: vec![],
+            state: TableState::default(),
+            name: Some(String::new()),
+            busy: false,
+        });
+    }
+
+    fn on_playlist_key(&mut self, key: KeyEvent) {
+        let Some(p) = &mut self.playlist_picker else {
+            return;
+        };
+        if p.busy {
+            return;
+        }
+        if let Some(name) = &mut p.name {
+            match key.code {
+                // Back to the list, if there is one.
+                KeyCode::Esc if p.track.is_some() => p.name = None,
+                KeyCode::Esc => self.playlist_picker = None,
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => name.clear(),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => name.push(c),
+                KeyCode::Enter => self.create_playlist(),
+                _ => {}
+            }
+            return;
+        }
+        let rows = p.lists.len() + 1;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('m') => self.playlist_picker = None,
+            KeyCode::Up | KeyCode::Char('k') => sel(&mut p.state, rows, -1),
+            KeyCode::Down | KeyCode::Char('j') => sel(&mut p.state, rows, 1),
+            KeyCode::PageUp => sel(&mut p.state, rows, -10),
+            KeyCode::PageDown => sel(&mut p.state, rows, 10),
+            KeyCode::Enter => match p.state.selected().unwrap_or(0).checked_sub(1) {
+                None => p.name = Some(String::new()),
+                Some(i) => {
+                    if let (Some(l), Some(t)) = (p.lists.get(i).cloned(), p.track.clone()) {
+                        p.busy = true;
+                        self.add_to_playlist(l, t);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn add_to_playlist(&self, list: Playlist, t: Track) {
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let done = async {
+                // Looking through a very long playlist takes too many requests.
+                if list.total() <= 500 {
+                    let have = api.playlist_tracks(&list.id).await?;
+                    if have.iter().any(|h| h.uri == t.uri) {
+                        return Ok(trf("{} is already in \"{}\"", &[&t.name, &list.name]));
+                    }
+                }
+                api.add_to_playlist(&list.id, std::slice::from_ref(&t.uri))
+                    .await?;
+                Ok::<_, anyhow::Error>(trf("Added {} to \"{}\"", &[&t.name, &list.name]))
+            };
+            let _ = tx.send(Msg::PlaylistDone(done.await.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Create a private playlist with the typed name, with the song if any.
+    fn create_playlist(&mut self) {
+        let Some(p) = &mut self.playlist_picker else {
+            return;
+        };
+        let name = p.name.clone().unwrap_or_default().trim().to_string();
+        if name.is_empty() {
+            return self.error(tr("Give the playlist a name"));
+        }
+        let taken = self.library.iter().any(|i| {
+            matches!(i, Item::Playlist(l) if l.name.trim().to_lowercase() == name.to_lowercase())
+        });
+        if taken {
+            return self.error(trf("You already have a playlist called \"{}\"", &[&name]));
+        }
+        p.busy = true;
+        let track = p.track.clone();
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let done = async {
+                let list = api.create_playlist(&name, "").await?;
+                let Some(t) = track else {
+                    return Ok(trf("Created \"{}\"", &[&name]));
+                };
+                match api
+                    .add_to_playlist(&list.id, std::slice::from_ref(&t.uri))
+                    .await
+                {
+                    Ok(()) => Ok(trf("Created \"{}\" with {}", &[&name, &t.name])),
+                    Err(e) => anyhow::bail!(trf(
+                        "Created \"{}\", but couldn't add the song: {}",
+                        &[&name, &format!("{e:#}")]
+                    )),
+                }
+            };
+            let _ = tx.send(Msg::PlaylistDone(done.await.map_err(|e| format!("{e:#}"))));
         });
     }
 
@@ -1868,10 +2390,10 @@ impl App {
                 Some(Item::Track(t)) => Some(t.clone()),
                 _ => None,
             },
-            Tab::Queue => self
-                .queue_state
-                .selected()
-                .and_then(|i| self.queue.as_ref()?.queue.get(i).cloned()),
+            Tab::Queue => self.queue_state.selected().and_then(|i| {
+                let all = self.up_next.mine.iter().cloned();
+                all.chain(self.spotify_next()).nth(i)
+            }),
             Tab::Profile => match self.pane {
                 Pane::Artists => None,
                 Pane::Tracks => pick(&self.profile_state, &self.top_tracks),
@@ -2143,16 +2665,26 @@ impl App {
                     self.text_scroll = 0;
                     self.held_line = None;
                 }
+                let now = uri(&pb);
                 self.playback = pb;
+                // Spotify's reports can jump back to the last song for a
+                // while; irie's own player knows better.
+                if let Some(u) = now.filter(|_| !self.is_local()) {
+                    self.song_came_up(u);
+                }
                 self.keep_chosen_volume();
+                self.keep_chosen_modes();
                 self.keep_seek();
                 self.playback_at = Instant::now();
                 self.playback_loaded = true;
                 self.maybe_autoconnect();
                 self.load_lyrics();
                 self.load_cover();
+                self.load_liked();
             }
             Msg::VolumeSent(error) => self.on_volume_sent(error),
+            Msg::RepeatSent(error) => self.on_repeat_sent(error),
+            Msg::ShuffleSent(error) => self.on_shuffle_sent(error),
             Msg::SeekSent(error) => self.on_seek_sent(error),
             // Picked or unpicked since this lookup started: it's stale.
             Msg::Lyrics { uri, bound, .. }
@@ -2251,8 +2783,9 @@ impl App {
                 sel(&mut self.search_state, self.search_results.len(), 0);
             }
             Msg::Queue(q) => {
-                let len = q.queue.len();
+                self.up_next.prune(&q.queue);
                 self.queue = Some(q);
+                let len = self.queue_len();
                 sel(&mut self.queue_state, len, 0);
             }
             Msg::Top {
@@ -2282,7 +2815,33 @@ impl App {
                     self.load_queue();
                 }
             }
-            Msg::Queued => {}
+            Msg::Liked(uri, on, changed) => {
+                self.liked.insert(uri, on);
+                if changed {
+                    self.info(tr(if on {
+                        "♥ Added to Liked Songs"
+                    } else {
+                        "Removed from Liked Songs; * adds it back"
+                    }));
+                }
+            }
+            Msg::PlaylistDone(done) => {
+                self.playlist_picker = None;
+                match done {
+                    Ok(said) => self.info(said),
+                    Err(e) => self.error(e),
+                }
+                self.load_playlists();
+            }
+            Msg::HandedOver(Ok(())) => {
+                self.switching = false;
+                self.refresh_shortly();
+            }
+            Msg::HandedOver(Err((t, e))) => {
+                self.switching = false;
+                self.up_next.give_back(*t);
+                self.error(e);
+            }
             Msg::Info(s) => self.info(s),
             Msg::Error(s) => {
                 if self.shows.is_none() {
@@ -2339,7 +2898,10 @@ impl App {
                     self.watch.offline();
                     self.error(tr("Web player went offline; reconnecting…"));
                 }
-                SpeakerEvent::Changed(playing) => {
+                SpeakerEvent::Changed(playing, uri) => {
+                    if self.is_local() {
+                        self.song_came_up(uri);
+                    }
                     if playing {
                         self.watch.started_at = Some(Instant::now());
                     }
@@ -2504,6 +3066,7 @@ impl App {
 
     pub fn on_tick(&mut self, bands: usize) {
         self.sync_touch_bar();
+        self.feed_queue();
         let tap = self.speaker.as_ref().map(|sp| sp.tap.clone());
         let has_audio = match tap {
             Some(t) => {
@@ -2559,6 +3122,9 @@ impl App {
         if self.picker.is_some() {
             return self.on_picker_key(key);
         }
+        if self.playlist_picker.is_some() {
+            return self.on_playlist_key(key);
+        }
 
         // Tab-specific keys first.
         if self.on_tab_key(key) {
@@ -2603,6 +3169,9 @@ impl App {
             }
             KeyCode::Char('F') => self.open_picker(),
             KeyCode::Char('c') => self.copy_lyrics(),
+            KeyCode::Char('*') => self.toggle_liked(),
+            KeyCode::Char('m') => self.open_playlist_picker(),
+            KeyCode::Char('C') => self.open_new_playlist(),
             KeyCode::Char('U') => self.update_hidden = self.update.clone(),
             KeyCode::Char('f') if self.tab == Tab::Now && self.showing_synced() => {
                 self.toggle_follow()
@@ -2821,26 +3390,12 @@ impl App {
                 }
             }
             Tab::Queue => {
-                let len = self.queue.as_ref().map(|q| q.queue.len()).unwrap_or(0);
                 if delta != 0 {
+                    let len = self.queue_len();
                     sel(&mut self.queue_state, len, delta);
                     return true;
                 }
-                match code {
-                    KeyCode::Char('R') => {
-                        self.load_queue();
-                        true
-                    }
-                    KeyCode::Enter => {
-                        // Spotify can't jump inside the queue; skip forward instead.
-                        let i = self.queue_state.selected().unwrap_or(0);
-                        for _ in 0..=i.min(20) {
-                            self.skip(true);
-                        }
-                        true
-                    }
-                    _ => false,
-                }
+                self.on_queue_key(code)
             }
             Tab::Profile => {
                 if delta != 0 {
@@ -3134,6 +3689,161 @@ mod tests {
             let why = app.no_lyrics().expect("shows the visualizer");
             assert!(crate::i18n::lookup(crate::i18n::Lang::Ja, why).is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn repeat_and_shuffle_hold_until_spotify_catches_up() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let press = |app: &mut App, c| {
+            app.on_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        };
+        // Spotify still answers with how things were before.
+        let old = || {
+            Msg::Playback(Some(PlaybackState {
+                repeat_state: "off".into(),
+                ..Default::default()
+            }))
+        };
+        let now = |app: &App| {
+            let pb = app.playback.as_ref().unwrap();
+            (pb.repeat_state.clone(), pb.shuffle_state)
+        };
+        app.on_msg(old());
+        press(&mut app, 'r');
+        press(&mut app, 's');
+        app.on_msg(old());
+        assert_eq!(now(&app), ("context".into(), true));
+        press(&mut app, 'r');
+        app.on_msg(old());
+        assert_eq!(now(&app), ("track".into(), true));
+        press(&mut app, 'r');
+        assert_eq!(now(&app).0, "off");
+        // One request at a time, then straight to the latest.
+        assert_eq!(app.repeat.sending, Some("context"));
+        app.on_msg(Msg::RepeatSent(None));
+        assert_eq!(app.repeat.sending, Some("off"));
+        press(&mut app, 'r');
+        // Refused: show what Spotify says.
+        app.on_msg(Msg::RepeatSent(Some("repeat: no".into())));
+        app.on_msg(old());
+        assert_eq!(now(&app), ("off".into(), true));
+        assert_eq!(app.repeat.sending, None);
+    }
+
+    #[tokio::test]
+    async fn picks_or_names_a_playlist_for_a_song() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        let press = |app: &mut App, code| {
+            app.on_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        };
+        let user = |id: &str| User {
+            id: id.into(),
+            ..Default::default()
+        };
+        let list = |name: &str, owner: &str, collaborative| Playlist {
+            name: name.into(),
+            owner: Some(user(owner)),
+            collaborative,
+            ..Default::default()
+        };
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.playlist_picker.is_none(), "no song to add");
+        app.on_msg(Msg::Me(user("me")));
+        app.on_msg(Msg::Playlists(vec![
+            list("Mine", "me", false),
+            list("Theirs", "you", false),
+            list("Ours", "you", true),
+        ]));
+        app.on_msg(Msg::Playback(Some(PlaybackState {
+            item: Some(Track {
+                uri: "spotify:track:a".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+        press(&mut app, KeyCode::Char('m'));
+        let p = app.playlist_picker.as_ref().unwrap();
+        let names: Vec<_> = p.lists.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Mine", "Ours"]);
+        // "New playlist…", with a name that's taken, then a new one.
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Enter);
+        for c in "mine".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.playlist_picker.as_ref().unwrap().busy);
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.playlist_picker.as_ref().unwrap().busy);
+        app.on_msg(Msg::PlaylistDone(Ok("Created".into())));
+        assert!(app.playlist_picker.is_none());
+        app.on_msg(Msg::Liked("spotify:track:a".into(), true, true));
+        assert_eq!(app.liked.get("spotify:track:a"), Some(&true));
+    }
+
+    /// Spotify's reports jump between the old song and the new one for a
+    /// while; irie's own player doesn't.
+    #[tokio::test]
+    async fn removed_songs_are_skipped_once_despite_stale_reports() {
+        use crate::api::Device;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Api::new(Arc::new(crate::auth::Auth::for_test()));
+        let mut app = App::new(api, None, "irie".into(), false, tx);
+        app.device_id = Some("me".into());
+        let song = |uri: &str| Track {
+            uri: uri.into(),
+            duration_ms: 200_000,
+            ..Default::default()
+        };
+        let report = |uri: &str| {
+            Msg::Playback(Some(PlaybackState {
+                is_playing: true,
+                item: Some(song(uri)),
+                device: Some(Device {
+                    id: Some("me".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        let plays = |uri: &str| Msg::Speaker(SpeakerEvent::Changed(true, uri.into()));
+        app.on_msg(report("a"));
+        app.on_msg(plays("a"));
+        app.tab = Tab::Queue;
+        app.on_msg(Msg::Queue(Queue {
+            currently_playing: None,
+            queue: vec![song("b"), song("c"), song("d")],
+        }));
+        let press = |app: &mut App, c| {
+            app.on_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+        };
+        // Remove b, and make c yours.
+        press(&mut app, 'x');
+        press(&mut app, 'K');
+        assert_eq!(app.up_next.mine[0].uri, "c");
+        assert_eq!(app.spotify_next().len(), 1);
+        // Reports flip to b and back without using up its skip.
+        app.on_msg(report("b"));
+        app.on_msg(report("a"));
+        assert!(!app.switching);
+        // b really comes up: on to c, once.
+        app.on_msg(plays("b"));
+        assert!(app.switching && app.up_next.mine.is_empty());
+        press(&mut app, 'n');
+        app.on_msg(Msg::HandedOver(Ok(())));
+        app.on_msg(plays("c"));
+        assert!(!app.switching, "yours plays");
     }
 
     #[tokio::test]

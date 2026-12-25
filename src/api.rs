@@ -311,6 +311,7 @@ pub struct Playlist {
     pub uri: String,
     pub description: Option<String>,
     pub owner: Option<User>,
+    pub collaborative: bool,
     pub tracks: Option<Total>,
     pub items: Option<Total>,
 }
@@ -361,6 +362,20 @@ pub struct PlaybackState {
     pub progress_ms: Option<u64>,
     pub item: Option<Track>,
     pub context: Option<Context>,
+    pub actions: Actions,
+}
+
+/// What Spotify doesn't allow for what's playing.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Actions {
+    pub disallows: std::collections::HashMap<String, Option<bool>>,
+}
+
+impl PlaybackState {
+    pub fn disallows(&self, action: &str) -> bool {
+        self.actions.disallows.get(action) == Some(&Some(true))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -720,6 +735,19 @@ impl Api {
     }
 
     // ----- library -----
+
+    /// Whether a song (or episode) is in Liked Songs.
+    pub async fn is_liked(&self, uri: &str) -> Result<bool> {
+        let path = format!("/me/library/contains?uris={}", enc(uri));
+        let saved: Vec<bool> = self.get(&path).await?;
+        Ok(saved.first().copied().unwrap_or(false))
+    }
+
+    pub async fn set_liked(&self, uri: &str, liked: bool) -> Result<()> {
+        let method = if liked { Method::PUT } else { Method::DELETE };
+        let path = format!("/me/library?uris={}", enc(uri));
+        self.send(method, &path, None).await.map(|_| ())
+    }
 
     pub async fn playlists(&self) -> Result<Vec<Playlist>> {
         self.all_pages("/me/playlists?limit=50", 1000).await
