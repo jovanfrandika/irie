@@ -463,11 +463,16 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
         auth: api.auth().clone(),
         tx: tx.clone(),
     };
-    match webplayer::WebSpeaker::spawn(&spec).await {
-        Ok(s) => speaker = Some(s),
-        Err(e) => {
-            eprintln!("warning: {e:#}\nContinuing as a remote control only.");
-            tokio::time::sleep(Duration::from_secs(2)).await;
+    // Another irie on this computer may have a player already.
+    let mut seat = player::Seat::new(paths.player_file());
+    let first = seat.take();
+    if first {
+        match webplayer::WebSpeaker::spawn(&spec).await {
+            Ok(s) => speaker = Some(s),
+            Err(e) => {
+                eprintln!("warning: {e:#}\nContinuing as a remote control only.");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
     }
     // Old librespot caches (credentials, up to 1 GB of audio) are no longer used.
@@ -482,10 +487,10 @@ async fn tui(cfg: Config, paths: Paths, api: Api) -> Result<()> {
         cfg.autoconnect,
         tx.clone(),
     );
-    if app.speaker.is_none() {
+    if first && app.speaker.is_none() {
         app.engine_error = Some("engine offline".into());
     } else {
-        app.keep_player(spec, paths.player_file());
+        app.keep_player(spec, seat);
     }
     app.update_file = cfg.update_check.then(|| paths.update_file());
     app.history_file = cfg.history.then(|| paths.history_file());

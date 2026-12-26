@@ -247,6 +247,8 @@ pub enum Msg {
     Error(String),
     Speaker(SpeakerEvent),
     /// irie's player was started again.
+    /// The music was moved to this window's new player, or why it wasn't.
+    PlayerMoved(Option<String>),
     PlayerStarted(std::result::Result<Arc<WebSpeaker>, String>),
     /// Whether Spotify still lists irie's player; `None` if it couldn't say.
     PlayerListed(Option<bool>),
@@ -263,7 +265,11 @@ pub struct App {
     /// How to start irie's player again, and when to.
     player_spec: Option<crate::webplayer::Spec>,
     watch: crate::player::Watch,
-    player_file: Option<std::path::PathBuf>,
+    seat: Option<crate::player::Seat>,
+    /// The device of the irie in another window that has the player.
+    pub other_player: Option<String>,
+    /// Moving the player from that window to this one.
+    moving: bool,
     /// Wall-clock time of the last poll: a jump means the computer slept.
     last_wall: SystemTime,
     /// A newer version than this one, and one whose banner was hidden.
@@ -496,7 +502,9 @@ impl App {
             tx,
             player_spec: None,
             watch: Default::default(),
-            player_file: None,
+            seat: None,
+            other_player: None,
+            moving: false,
             last_wall: SystemTime::now(),
             update: None,
             update_hidden: None,
@@ -632,6 +640,8 @@ impl App {
         let due = self
             .last_history
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(20 * 60));
+        // One window is enough.
+        let due = due && !self.is_remote();
         let Some(file) = self.history_file.clone().filter(|_| due) else {
             return;
         };
@@ -736,18 +746,121 @@ impl App {
         }
     }
 
-    /// Keep irie's player running with `spec`, noting its device in `file`.
-    pub fn keep_player(&mut self, spec: crate::webplayer::Spec, file: std::path::PathBuf) {
-        crate::player::Note::write(&file, None);
+    /// Keep irie's player running with `spec`, or be a remote for the irie
+    /// that has it.
+    pub fn keep_player(&mut self, spec: crate::webplayer::Spec, seat: crate::player::Seat) {
         self.player_spec = Some(spec);
-        self.player_file = Some(file);
-        self.watch.starting();
+        let held = seat.held();
+        self.seat = Some(seat);
+        if held {
+            self.note_player();
+            self.watch.starting();
+        } else {
+            self.find_other_player();
+            self.info(tr(
+                "irie is already open in another window; this one controls it",
+            ));
+        }
+    }
+
+    /// Another irie on this computer has the player.
+    pub fn is_remote(&self) -> bool {
+        self.seat.as_ref().is_some_and(|s| !s.held()) && !self.moving
     }
 
     fn note_player(&self) {
-        if let Some(f) = &self.player_file {
-            crate::player::Note::write(f, self.device_id.as_deref());
+        if let Some(s) = self.seat.as_ref().filter(|s| s.held()) {
+            s.write(self.device_id.as_deref());
         }
+    }
+
+    fn find_other_player(&mut self) {
+        let other = self.seat.as_ref().and_then(|s| s.other());
+        self.other_player = other.and_then(|n| n.device_id);
+    }
+
+    /// Every second: who has the player? Returns true if it's this irie.
+    fn watch_seat(&mut self) -> bool {
+        let Some(seat) = &mut self.seat else {
+            return false;
+        };
+        if seat.held() {
+            if seat.other().is_some() {
+                self.make_way();
+                return false;
+            }
+            return true;
+        }
+        if self.moving {
+            // The other window makes way once it sees the note.
+            if self.device_id.is_some() && self.other_player.is_none() {
+                if seat.take() {
+                    self.moving = false;
+                }
+                seat.write(self.device_id.as_deref());
+            }
+            return true;
+        }
+        if !seat.take_if_left() {
+            self.find_other_player();
+            return false;
+        }
+        // The other window is gone. Pick up where it was.
+        self.watch.old_id = self.other_player.take();
+        self.watch.was_ours = true;
+        self.note_player();
+        self.restart_player();
+        true
+    }
+
+    /// Another window took the player, music and all.
+    fn make_way(&mut self) {
+        if let Some(seat) = &mut self.seat {
+            seat.give_up();
+        }
+        self.lose_player();
+        self.watch = Default::default();
+        self.engine_error = None;
+        self.capture_problem = None;
+        self.touch_bar_state = None;
+        if let Some(sp) = self.speaker.take() {
+            sp.retire();
+            tokio::spawn(async move { sp.shutdown().await });
+        }
+        self.find_other_player();
+        self.info(tr("The player moved to irie in another window"));
+    }
+
+    /// Start a player in this window, and move the music to it.
+    fn move_player_here(&mut self) {
+        self.moving = true;
+        self.autoconnected = true;
+        self.info(tr("Moving the player to this window…"));
+        self.restart_player();
+    }
+
+    /// This window's player is ready to take the music.
+    fn take_music(&self, id: String) {
+        // Not from the phone, or wherever else it's playing.
+        let on = self.playback.now.as_ref().and_then(|p| p.device.as_ref());
+        let play = self.playback.is_playing();
+        let elsewhere = on.is_some_and(|d| d.id.is_some() && d.id != self.other_player);
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let mut error = None;
+            for _ in 0..6 {
+                if elsewhere && play {
+                    break;
+                }
+                // It needs a moment to show up in Spotify's device list.
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                error = api.transfer(&id, play).await.err();
+                if error.is_none() {
+                    break;
+                }
+            }
+            let _ = tx.send(Msg::PlayerMoved(error.map(|e| format!("{e:#}"))));
+        });
     }
 
     /// Every second: notice sleep, and bring back a player that's gone.
@@ -756,7 +869,7 @@ impl App {
         let now = SystemTime::now();
         let gap = now.duration_since(self.last_wall).unwrap_or_default();
         self.last_wall = now;
-        if self.player_spec.is_none() {
+        if self.player_spec.is_none() || !self.watch_seat() {
             return;
         }
         if gap >= NAP {
@@ -764,8 +877,8 @@ impl App {
             self.watch.woke(gap);
         }
         // `irie play` found that Spotify doesn't know our player anymore.
-        if let Some(f) = &self.player_file
-            && let Some(id) = crate::player::restart_asked(f)
+        if let Some(s) = self.seat.as_ref().filter(|s| s.held())
+            && let Some(id) = crate::player::restart_asked(s.note_file())
             && self.device_id.as_deref() == Some(id.as_str())
         {
             self.watch.restart_now();
@@ -1175,8 +1288,19 @@ impl App {
             .filter(|d| d.id.is_none() || d.id != self.watch.old_id);
         match active {
             Some(d) => d.id.clone(),
-            None => self.device_id.clone(),
+            None => self.own_player(),
         }
+    }
+
+    /// The player on this computer, in whichever window it is.
+    fn own_player(&self) -> Option<String> {
+        self.device_id.clone().or_else(|| self.other_player.clone())
+    }
+
+    /// The music plays from irie in another window.
+    pub fn plays_in_other_window(&self) -> bool {
+        let on = self.playback.now.as_ref().and_then(|p| p.device.as_ref());
+        self.other_player.is_some() && on.is_some_and(|d| d.id == self.other_player)
     }
 
     pub fn progress_ms(&self) -> u64 {
@@ -1202,7 +1326,7 @@ impl App {
         let api = self.api.clone();
         if self.playback.now.is_none() {
             // Nothing active anywhere: wake up our own device.
-            if let Some(id) = self.device_id.clone() {
+            if let Some(id) = self.own_player() {
                 self.command("play", async move { api.transfer(&id, true).await });
             }
         } else if playing {
@@ -2604,7 +2728,14 @@ impl App {
                 sel(&mut self.profile_state, self.top_tracks.len(), 0);
                 sel(&mut self.recent_state, self.recent.len(), 0);
             }
-            Msg::Devices(ds) => {
+            Msg::Devices(mut ds) => {
+                if self.is_remote() {
+                    ds.push(crate::api::Device {
+                        name: self.device_name.clone(),
+                        kind: "computer".into(),
+                        ..Default::default()
+                    });
+                }
                 let mut st = TableState::default();
                 st.select(ds.iter().position(|d| d.is_active).or(Some(0)));
                 if ds.is_empty() {
@@ -2664,6 +2795,17 @@ impl App {
             Msg::PlayerListed(Some(true)) => {}
             Msg::PlayerListed(Some(false)) => self.watch.restart_now(),
             Msg::PlayerListed(None) => self.watch.check_again(),
+            Msg::PlayerMoved(error) => {
+                if let Some(e) = error {
+                    log::warn!("moving the music: {e}");
+                    self.info(tr("Press d to pick a device"));
+                } else {
+                    self.info(tr("The player is in this window now"));
+                }
+                // Now the other window can let go of its player.
+                self.watch.old_id = self.other_player.take();
+                self.refresh_playback();
+            }
             Msg::PlayerStarted(Ok(sp)) => self.speaker = Some(sp),
             Msg::PlayerStarted(Err(e)) => {
                 self.engine_error = Some("web player stopped".into());
@@ -2679,6 +2821,9 @@ impl App {
                         self.watch.was_ours = false;
                         self.autoconnected = false;
                         self.playback.loaded = false;
+                    }
+                    if self.moving && self.other_player.is_some() {
+                        self.take_music(id.clone());
                     }
                     self.device_id = Some(id);
                     self.note_player();
@@ -3303,7 +3448,9 @@ impl App {
             KeyCode::Enter => {
                 if let Some(d) = st.selected().and_then(|i| devs.get(i)).cloned() {
                     self.devices = None;
-                    if let Some(id) = d.id {
+                    if d.id.is_none() && self.is_remote() {
+                        self.move_player_here();
+                    } else if let Some(id) = d.id {
                         let api = self.api.clone();
                         self.info(trf("Switching to {}", &[&d.name]));
                         let play = self.playback.is_playing();

@@ -150,20 +150,28 @@ fn draw_screen(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_overlays(f: &mut Frame, app: &mut App) {
+    let remote = app.is_remote();
     if let Some((devs, st)) = &mut app.devices {
         let area = popup(f.area(), 60, devs.len() as u16 + 4);
         f.render_widget(Clear, area);
+        let other = &app.other_player;
         let rows = devs.iter().map(|d| {
+            let name = match (other, &d.id) {
+                (Some(o), Some(id)) if o == id => trf("{} (other window)", &[&d.name]),
+                (_, None) if remote => trf("{} (this window)", &[&d.name]),
+                _ => d.name.clone(),
+            };
+            // Not running yet, so it has no volume.
+            let volume = match d.volume_percent {
+                Some(v) => trf("volume {}%", &[&v]),
+                None if remote && d.id.is_none() => String::new(),
+                None => tr("volume fixed").into(),
+            };
             Row::new(vec![
                 Cell::from(if d.is_active { "●" } else { " " }).style(Style::new().fg(th().accent)),
-                Cell::from(d.name.clone()),
+                Cell::from(name),
                 Cell::from(d.kind.to_lowercase()).style(Style::new().fg(th().dim)),
-                Cell::from(
-                    d.volume_percent
-                        .map(|v| trf("volume {}%", &[&v]))
-                        .unwrap_or_else(|| tr("volume fixed").into()),
-                )
-                .style(Style::new().fg(th().dim)),
+                Cell::from(volume).style(Style::new().fg(th().dim)),
             ])
         });
         let t = Table::new(
@@ -592,16 +600,21 @@ fn draw_now(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let remote = app.playback.is_playing() && !app.is_local();
     if remote {
+        let (what, how) = if app.plays_in_other_window() {
+            (
+                tr("Playing from irie in another window"),
+                tr("To see the visualizer here, press d and pick this window."),
+            )
+        } else {
+            (
+                tr("Playing on another device"),
+                tr("The visualizer reacts to audio played by irie. Press d to listen here."),
+            )
+        };
         let msg = Paragraph::new(vec![
             Line::from(""),
-            Line::from(Span::styled(
-                tr("Playing on another device"),
-                Style::new().fg(th().gold),
-            )),
-            Line::from(Span::styled(
-                tr("The visualizer reacts to audio played by irie. Press d to listen here."),
-                Style::new().fg(th().dim),
-            )),
+            Line::from(Span::styled(what, Style::new().fg(th().gold))),
+            Line::from(Span::styled(how, Style::new().fg(th().dim))),
         ])
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true });

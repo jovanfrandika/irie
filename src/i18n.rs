@@ -954,6 +954,66 @@ static STRINGS: &[(&str, [&str; 3])] = &[
         ["次の曲を準備中…", "正在準備下一首…", "正在准备下一首…"],
     ),
     (
+        "irie is already open in another window; this one controls it",
+        [
+            "irie は別のウィンドウで開いています。ここから操作できます",
+            "irie 已在另一個視窗開啟；這裡用來控制它",
+            "irie 已在另一个窗口打开；这里用来控制它",
+        ],
+    ),
+    (
+        "The player moved to irie in another window",
+        [
+            "プレーヤーは別のウィンドウの irie に移りました",
+            "播放器已移到另一個視窗的 irie",
+            "播放器已移到另一个窗口的 irie",
+        ],
+    ),
+    (
+        "Moving the player to this window…",
+        [
+            "プレーヤーをこのウィンドウに移しています…",
+            "正在將播放器移到這個視窗…",
+            "正在将播放器移到这个窗口…",
+        ],
+    ),
+    (
+        "The player is in this window now",
+        [
+            "プレーヤーはこのウィンドウに移りました",
+            "播放器現在在這個視窗",
+            "播放器现在在这个窗口",
+        ],
+    ),
+    (
+        "{} (other window)",
+        [
+            "{}（別のウィンドウ）",
+            "{}（另一個視窗）",
+            "{}（另一个窗口）",
+        ],
+    ),
+    (
+        "{} (this window)",
+        ["{}（このウィンドウ）", "{}（這個視窗）", "{}（这个窗口）"],
+    ),
+    (
+        "Playing from irie in another window",
+        [
+            "別のウィンドウの irie で再生中",
+            "正在另一個視窗的 irie 播放",
+            "正在另一个窗口的 irie 播放",
+        ],
+    ),
+    (
+        "To see the visualizer here, press d and pick this window.",
+        [
+            "ここでビジュアライザーを見るには、d を押してこのウィンドウを選んでください。",
+            "要在這裡看視覺化效果，請按 d 並選擇這個視窗。",
+            "要在这里看可视化效果，请按 d 并选择这个窗口。",
+        ],
+    ),
+    (
         "♥ Added to Liked Songs",
         [
             "♥ お気に入りの曲に追加しました",

@@ -161,7 +161,7 @@ irie logout
 | `[` / `]` | volume by 1% |
 | `V` | type an exact volume |
 | `s` / `r` | shuffle / cycle repeat |
-| `d` | choose playback device |
+| `d` | choose playback device, or move the player to this window |
 | `v` | cycle visualizer style |
 | `T` | cycle color theme |
 | `L` | switch between the visualizer and lyrics / transcript |

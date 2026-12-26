@@ -120,9 +120,14 @@ pub struct Note {
 }
 
 impl Note {
+    #[cfg(test)]
     pub fn write(file: &Path, device_id: Option<&str>) {
+        Self::write_as(file, std::process::id(), device_id);
+    }
+
+    fn write_as(file: &Path, pid: u32, device_id: Option<&str>) {
         let note = Note {
-            pid: std::process::id(),
+            pid,
             device_id: device_id.map(String::from),
         };
         let tmp = file.with_extension("json.tmp");
@@ -158,6 +163,89 @@ fn alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn alive(_pid: u32) -> bool {
     true
+}
+
+/// One irie per computer runs a player; the others are remotes for it. The
+/// one that does holds a lock, which the system lets go of however it ends.
+/// Another takes over by writing its own note, and the holder makes way.
+#[derive(Debug)]
+pub struct Seat {
+    note: PathBuf,
+    pid: u32,
+    lock: Option<std::fs::File>,
+    /// Ticks the lock was free although another irie's note is still there.
+    free_for: u32,
+}
+
+impl Seat {
+    pub fn new(note: PathBuf) -> Self {
+        Self {
+            note,
+            pid: std::process::id(),
+            lock: None,
+            free_for: 0,
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    /// Take the lock if nobody has it.
+    pub fn take(&mut self) -> bool {
+        if self.lock.is_some() {
+            return true;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.note.with_extension("lock"));
+        match file.map(|f| (f.try_lock(), f)) {
+            Ok((Ok(()), f)) => self.lock = Some(f),
+            Ok((Err(std::fs::TryLockError::WouldBlock), _)) => {}
+            // No locks on this disk: better two players than none.
+            Ok((Err(std::fs::TryLockError::Error(e)), f)) => {
+                log::warn!("player lock: {e}");
+                self.lock = Some(f);
+            }
+            Err(e) => log::warn!("player lock: {e}"),
+        }
+        self.held()
+    }
+
+    /// As a remote, every second: take over if the irie with the player is
+    /// gone, but leave the lock to one that's just taking over.
+    pub fn take_if_left(&mut self) -> bool {
+        if !self.take() {
+            self.free_for = 0;
+            return false;
+        }
+        self.free_for += 1;
+        if self.other().is_some() && self.free_for < 10 {
+            self.lock = None;
+        }
+        self.held()
+    }
+
+    /// The other irie that has the player, or is taking it.
+    pub fn other(&self) -> Option<Note> {
+        Note::read(&self.note).filter(|n| n.pid != self.pid)
+    }
+
+    pub fn write(&self, device_id: Option<&str>) {
+        Note::write_as(&self.note, self.pid, device_id);
+    }
+
+    /// Let the other one have it.
+    pub fn give_up(&mut self) {
+        self.lock = None;
+        self.free_for = 0;
+    }
+
+    pub fn note_file(&self) -> &Path {
+        &self.note
+    }
 }
 
 fn restart_file(note: &Path) -> PathBuf {
@@ -208,6 +296,39 @@ mod tests {
         w.restart_now();
         w.hopeless = true;
         assert_eq!(w.take_due(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_player_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("irie-seat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("player.json");
+        let mut a = Seat::new(file.clone());
+        let mut b = Seat::new(file.clone());
+        // Another process that's alive.
+        b.pid = std::os::unix::process::parent_id();
+        assert!(a.take());
+        a.write(Some("a"));
+        assert!(!b.take() && !b.take_if_left());
+        assert_eq!(b.other().unwrap().device_id.as_deref(), Some("a"));
+        assert_eq!(a.other(), None);
+        // b takes over: a sees it and makes way, without grabbing it back.
+        b.write(Some("b"));
+        assert!(a.other().is_some());
+        a.give_up();
+        assert!(!a.take_if_left());
+        assert!(b.take());
+        assert!(!a.take_if_left());
+        // b quits, or crashes.
+        b.give_up();
+        std::fs::remove_file(&file).unwrap();
+        assert!(a.take_if_left());
+        a.give_up();
+        // A note left behind whose process number is someone else's now.
+        b.write(Some("b"));
+        assert_eq!((0..20).position(|_| a.take_if_left()), Some(9));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
