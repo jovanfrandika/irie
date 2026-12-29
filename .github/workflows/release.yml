@@ -84,7 +84,7 @@ jobs:
         run: |
           name="irie-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp README.md LICENSE config.example.toml "dist/$name/"
+          cp README.md LICENSE NOTICE config.example.toml "dist/$name/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/irie.exe" "dist/$name/"
             (cd dist && 7z a "$name.zip" "$name" >/dev/null)

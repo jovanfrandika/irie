@@ -305,4 +305,4 @@ Code map: `webplayer.rs` / `webhost.rs` (the web player and its helper) ·
 
 ## License
 
-MIT
+[Apache 2.0](LICENSE)

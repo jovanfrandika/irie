@@ -9,7 +9,7 @@ cat <<RUBY
 class Irie < Formula
   desc "Spotify client for the terminal: play, visualize, browse, queue and lyrics"
   homepage "https://github.com/jovanfrandika/irie"
-  license "MIT"
+  license "Apache-2.0"
 
   depends_on :macos
 
